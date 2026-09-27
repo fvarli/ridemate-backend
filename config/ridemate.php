@@ -177,12 +177,21 @@ return [
     | local environment. Tests bind their own in-memory double and never touch
     | either of these.
     |
+    | `operator_relay` is how the pilot signs in: no SMS is sent, the passcode
+    | is written for a human operator, who relays it to the invited tester.
+    | Temporary pilot infrastructure, not an SMS provider. Outside `local` and
+    | `testing` it refuses to construct unless `operator_relay_acknowledged` is
+    | also exactly `true` — a second key, so a driver value alone can never put
+    | live passcodes and full phone numbers on a deployed server's disk. See
+    | `OperatorRelaySmsSender`.
+    |
     | Production sign-in is not operational until an SMS adapter is configured.
     |
     */
 
     'sms' => [
         'driver' => env('RIDEMATE_SMS_DRIVER', 'null'),
+        'operator_relay_acknowledged' => env('RIDEMATE_SMS_OPERATOR_RELAY_ACKNOWLEDGED', false),
     ],
 
     /*

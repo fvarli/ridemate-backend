@@ -50,6 +50,20 @@ exactly. **No** verification records, consents, trips, seat requests or messages
 passcode sender refuses rather than discarding, so a deployment without one fails loudly
 instead of appearing to work while no member receives anything.
 
+**Pilot sign-in uses operator-relayed passcodes; no real SMS is sent.** With
+`RIDEMATE_SMS_DRIVER=operator_relay` the passcode is written to a private directory under
+`storage/app/operator-relay/` instead, and an operator relays it to the invited tester:
+
+```bash
+php8.4 artisan ridemate:otp:relay    # read-only: number, passcode, issued-at, unexpired only
+```
+
+This is temporary pilot infrastructure. The operator is the human gate for who gets in — there
+is deliberately no allowlist or invite check in code — and the OTP policy and `/auth/*`
+contract are unchanged. Outside `local` and `testing` the driver refuses to resolve unless
+`RIDEMATE_SMS_OPERATOR_RELAY_ACKNOWLEDGED=true` is also set. A production SMS adapter remains a
+production-readiness requirement. See `docs/architecture.md`.
+
 ## Requirements
 
 | Tool | Version |

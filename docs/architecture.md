@@ -226,6 +226,59 @@ than accumulating, and recording only the last four digits of the number.
 
 **Production sign-in is not operational until an SMS adapter is configured.**
 
+#### Pilot sign-in uses operator-relayed passcodes; no real SMS is sent
+
+`RIDEMATE_SMS_DRIVER=operator_relay` resolves `OperatorRelaySmsSender`, which is how the
+invite-only pilot signs in without an SMS provider. It is **temporary pilot infrastructure, not
+an SMS adapter**: no message leaves the server. The passcode `OtpService` already generated,
+hashed and committed is written to `storage/app/operator-relay/`, the operator reads it with
+`php8.4 artisan ridemate:otp:relay`, and relays it out of band to the invited tester, who
+enters it as usual. **The OTP policy and the `/auth/*` contract are unchanged** — same code,
+lifetime, attempt ceiling, cooldown and hourly cap, same `202`, same `POST /auth/otp/verify`.
+A production SMS adapter is still a production-readiness requirement; this does not retire it.
+
+**The operator is the human gate for invited testers.** Anybody can ask for a passcode, as
+before; only a number the operator recognises gets one relayed. There is intentionally no
+allowlist or invite check in code in this slice — that would be a second, weaker encoding of
+the same judgement, and it is a separate decision if the pilot outgrows one operator.
+
+**It fails closed outside an acknowledged pilot.** In `local` and `testing` the driver resolves
+on its own. In **every other environment** — not only `production`, since a `staging` box with
+real numbers is the same risk — its constructor also requires
+`RIDEMATE_SMS_OPERATOR_RELAY_ACKNOWLEDGED=true`, a second, separately named key compared
+strictly against boolean `true`. A driver value alone, copied from a `.env` or left over from a
+test, therefore cannot put live passcodes and full phone numbers on a deployed server's disk.
+It refuses at resolution, like `LocalEchoSmsSender` and `LaravelMailEmailSender`, so a
+misconfiguration fails at boot rather than at the first tester's sign-in. `null` stays the
+default and an unrecognised driver still throws.
+
+**The sink: one file per number, overwritten.** The operator serves several testers at once
+and must know whom each code is for, so — unlike the local echo — the full E.164 number is
+recorded, as JSON beside the code and the hand-off time. One file per number was chosen over an
+append log because it mirrors what is live: issuing a passcode invalidates every unresolved
+predecessor for that destination, so only the newest code a number was sent can verify, and
+that is exactly what one overwritten file holds. An append log would keep dead codes on disk
+for no reader, need a lock so two testers' writes cannot interleave, and need rotation to stay
+bounded. Each write goes to a `tempnam` file (created `0600` before any byte of the code lands)
+and is renamed into place, so a reader never sees half an entry; the directory is forced to
+`0700`; file names are a SHA-256 of the number so a listing is not a phone book; and
+`storage/app/.gitignore` keeps the directory out of version control. Nothing is written to the
+logging pipeline.
+
+**Bounded, and expired entries are removed by the writer, not the reader.** At most one entry
+per number, and every send first deletes entries (and abandoned temp files) older than the
+passcode lifetime. `ridemate:otp:relay` is strictly read-only: it lists entries younger than
+`ridemate.otp.ttl` — number, code, hand-off time — and nothing else, touches no database, logs
+nothing and deletes nothing, so running it twice shows the same thing. Entries left after the
+pilot's last send are inert, and deleting the directory is always safe. A listed code may
+already have been spent; the sink does not know about verification, and asking the database
+would mean the reader selecting rows it does not need.
+
+**Registration's SMS half goes the same way.** `SendRegistrationPasscode` injects the same
+`SmsSender`, so with this driver a registration's phone passcode also lands in the relay; no
+registration code changed. `SmsDeliveryFailed` remains the existing `500`: this sender fails
+only when the disk does, identically for every number, so it opens no recipient oracle.
+
 An **email delivery seam** sits beside it — `App\Otp\Email\EmailSender`, one method, no
 provider concepts — with the same refusing default and the same rule that an unrecognised
 driver is a configuration error rather than a silent downgrade. There is deliberately no
@@ -697,7 +750,9 @@ address or one handset receives.
 **Mature registration is still not operational for real members.** The SMS sender fails closed
 in production — no SMS provider has been selected — so no real member can receive a phone
 passcode, and mature registration requires both. So even once email delivery is activated,
-this stays true: the email half would be answered and the SMS half would not.
+this stays true: the email half would be answered and the SMS half would not. An acknowledged
+pilot running `operator_relay` is the one exception, and only for invited testers an operator
+relays codes to — see *Pilot sign-in uses operator-relayed passcodes* above.
 
 ### Rate limiting
 
@@ -1324,7 +1379,8 @@ store coordinates, which already works without one — the production SMS adapte
 without it, and it cannot be built honestly until something knows the driven road.
 
 **The production SMS adapter is a beta blocker, not a phase.** Sign-in is not operational
-until one is configured.
+until one is configured. The pilot's operator-relayed passcodes are temporary infrastructure
+for invited testers and do not change that.
 
 ## The schema, and what is deliberately absent
 

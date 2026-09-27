@@ -9,6 +9,7 @@ use App\Otp\Email\LaravelMailEmailSender;
 use App\Otp\Email\NullEmailSender;
 use App\Otp\Sms\LocalEchoSmsSender;
 use App\Otp\Sms\NullSmsSender;
+use App\Otp\Sms\OperatorRelaySmsSender;
 use App\Otp\Sms\SmsSender;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
@@ -38,6 +39,12 @@ class AppServiceProvider extends ServiceProvider
                 // not local, so a leaked configuration value cannot activate
                 // it on a real deployment.
                 'local_echo' => new LocalEchoSmsSender,
+
+                // Pilot sign-in: no SMS is sent, and an operator relays the
+                // code. Outside local and testing its constructor also demands
+                // ridemate.sms.operator_relay_acknowledged, so this value on
+                // its own cannot put live passcodes on a server's disk.
+                'operator_relay' => new OperatorRelaySmsSender,
 
                 // Not a fallback to null: an unrecognised driver is a
                 // configuration mistake, and quietly substituting something
