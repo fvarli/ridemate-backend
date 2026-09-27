@@ -202,10 +202,15 @@ final class RequestSeat
             throw SeatRequestRefused::ownRoute();
         }
 
-        // Cancelled and departed journeys are not passenger-visible anywhere —
-        // discovery excludes both — so they answer the way an unknown id does.
-        // A distinguishable refusal here would confirm which ids exist.
-        if (! $route->isPublished() || $route->departureState($now) === DepartureState::Past) {
+        // Cancelled and departed journeys, and those of a suspended driver,
+        // are not passenger-visible anywhere — discovery excludes all three —
+        // so they answer the way an unknown id does. A distinguishable refusal
+        // here would confirm which ids exist, and that a member is suspended.
+        if (
+            ! $route->isPublished()
+            || $route->departureState($now) === DepartureState::Past
+            || ! $route->account->isActive()
+        ) {
             $this->noSuchRoute($routeId);
         }
 

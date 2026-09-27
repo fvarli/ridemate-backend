@@ -72,7 +72,7 @@ the point: the horizon is a property of what reads the rows, and there was nothi
 ### Eligibility, and what it excludes
 
 A route is discoverable only when it is somebody else's, still live, still ahead, and belongs to
-a member who has a name:
+an active member who has a name:
 
 * **Not the caller's own.** Being shown your own journey as a travel option is nonsense, and it is
   the fastest way to make a feed look broken.
@@ -83,8 +83,35 @@ a member who has a name:
   profile has no name to show, and Phase 12 will not fill that gap with a placeholder, an id, or
   a phone number.
 
-The last exclusion is what makes discovery honest rather than what makes it convenient: it is the
-reason there is no such thing as an anonymous driver on this surface.
+* **Not a route whose owner is suspended.** Read live from the owner's account on every query,
+  never copied onto the route. See below.
+
+The profile exclusion is what makes discovery honest rather than what makes it convenient: it is
+the reason there is no such thing as an anonymous driver on this surface.
+
+### Suspension hides a driver's journeys; it does not withdraw them
+
+Suspension is a fact about an account, not about its routes, so it changes no route row. A
+suspended driver's routes stay `published` in the database and are simply not returned, because
+the owner's status is part of the eligibility query. There is no copied or cached flag on the
+route to keep in step, and no reactivation step: restoring the account makes the same routes
+discoverable again on the next query.
+
+Creating a seat request applies the same exclusion. `RequestSeat` refuses a suspended driver's
+route with the same `404` it gives a cancelled, departed or unknown one — a route discovery does
+not show cannot be reached by knowing its id, and a distinguishable answer would disclose that the
+driver is suspended.
+
+What suspension deliberately does **not** do is touch anything already under way:
+
+* a pending request stays `pending`. The passenger may still withdraw it; the driver cannot act
+  on it because their sessions are revoked and they cannot sign in;
+* an accepted request — the passenger's journey — stays `accepted`;
+* a trip in progress stays `in_progress`.
+
+Deciding what should happen to those — telling the passenger, cancelling the journey, ending the
+trip — is operator and emergency handling, and that is a separate, later slice. A suspension that
+silently cancelled them would already have made that decision, with no one looking.
 
 ### Ordering is recency, and says so
 

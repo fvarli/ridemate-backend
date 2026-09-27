@@ -40,7 +40,13 @@ final class AuthenticateByPhone
     public function __invoke(string $phoneE164, DeviceDescription $device): IssuedTokenPair
     {
         return DB::transaction(function () use ($phoneE164, $device): IssuedTokenPair {
-            $account = Account::query()->where('phone_e164', $phoneE164)->first();
+            // Locked, because suspension takes the same row lock before it
+            // revokes. A sign-in that reads `active` here therefore commits its
+            // session before a suspension's revocation can look for it, and one
+            // that waits reads `suspended` once the lock is granted. Unlocked,
+            // it could read `active` and open a session the revocation had
+            // already missed. See SuspendAccount.
+            $account = Account::query()->where('phone_e164', $phoneE164)->lockForUpdate()->first();
 
             if ($account instanceof Account && ! $account->isActive()) {
                 // Rolls back, which is the point: a suspended member must not

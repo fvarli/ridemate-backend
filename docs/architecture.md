@@ -184,6 +184,20 @@ is genuine and the account is not permitted, and a 401 would send the client rou
 sign-in loop forever. Producer is `ridemate:account:suspend`; `ridemate:account:restore`
 reverses it without reviving revoked sessions.
 
+Suspending is **one transaction**: the account row is locked, its status set, and every live
+session revoked (`account_suspended`), committing together or not at all. Passcode sign-in
+(`AuthenticateByPhone`) takes the same account row lock before it reads the status, so a sign-in
+racing a suspension either commits its session first — and the revocation then finds it — or waits
+and is refused. It can never open a session the revocation missed, which restoring the account
+would otherwise bring back. `SuspensionLockingTest` holds each side open on a second connection
+to prove the lock and the rollback.
+
+Suspension changes the account and its sessions and nothing else. The member's published routes
+stay `published` but are hidden from discovery and refuse new seat requests, both read live from
+the owner's status, so restore brings them back with no further step. Pending requests, accepted
+journeys and trips in progress are left exactly as they were; operator handling for those is a
+separate future slice. The discovery side is recorded in `decisions/0008-discovery-v1.md`.
+
 ### One-time passcodes
 
 Six digits, five-minute lifetime, five attempts, sixty-second resend cooldown, five issuances
@@ -841,8 +855,12 @@ A cursor from the wrong surface is refused rather than decoded.
 `GET /api/v1/routes/discover` returns other members' published journeys between an exact
 `origin_place_id` and `destination_place_id`, newest first, with the same keyset pagination.
 Eligibility excludes the caller's own routes, cancelled routes, one-off routes whose departure
-has passed, and routes whose owner has no profile — the card names a driver, so a driver
-without a name is not discoverable. Pages are filled rather than filtered, so a rejected
+has passed, routes whose owner has no profile — the card names a driver, so a driver
+without a name is not discoverable — and routes whose owner is suspended. The last is read live
+from the account, never stored on the route: the route stays `published`, creating a seat
+request on it answers `404` like any route discovery does not show, and restoring the owner makes
+it discoverable again. Suspension does not cancel, decline or end anything already pending,
+accepted or in progress. Pages are filled rather than filtered, so a rejected
 candidate never consumes a public slot and `next_cursor: null` means eligible results are
 genuinely exhausted.
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Routes;
 
 use App\Models\Account;
+use App\Models\AccountStatus;
 use App\Models\Profile;
 use App\Models\Route;
 use Carbon\CarbonImmutable;
@@ -158,6 +159,11 @@ final class DiscoverRoutes
             // afterwards so a route nobody can be named for never occupies a
             // slot on somebody's page.
             ->whereHas('account.profile')
+            // A suspended member's journeys stay published and are hidden here
+            // instead, read live from the owner rather than copied onto the
+            // route — so restoring the account is all it takes to bring them
+            // back. RequestSeat refuses the same routes.
+            ->whereRelation('account', 'status', AccountStatus::Active->value)
             ->where(function (Builder $q) use ($now): void {
                 // A recurring commute has no date to be behind us.
                 $q->where('recurrence', Recurrence::Weekdays->value)
