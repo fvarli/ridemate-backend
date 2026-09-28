@@ -6,6 +6,7 @@ namespace App\Profiles;
 
 use App\Models\Account;
 use App\Models\Profile;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
@@ -36,6 +37,13 @@ use Illuminate\Support\Facades\DB;
  * already existed by the time it wrote. One retry is enough because there is no
  * path that deletes a profile — once the row exists it stays, so the second
  * attempt cannot lose the same race twice.
+ *
+ * A RENAME IS SUBJECT TO ADR 0007
+ *
+ * Creating is unrestricted. Changing the stored name is asked of
+ * DisplayNameChangePolicy under the row lock, and refused with
+ * DisplayNameChangeRefused when it is too soon. The request that lost the
+ * create race above is, from then on, a rename like any other.
  *
  * The check-then-insert is not moved into an upsert. An upsert would collapse
  * created and updated into one statement and lose exactly the distinction the
@@ -101,7 +109,26 @@ final class SaveProfile
             ->first();
 
         if ($existing instanceof Profile) {
+            // The same normalized name is not a change, so it is answered
+            // before the policy and spends nothing — a retry over a dropped
+            // connection must stay safe.
+            if ($existing->display_name === $name->value) {
+                return new SavedProfile($existing, created: false);
+            }
+
+            // Checked under the row lock above, so two concurrent renames
+            // serialize: the second reads the first's committed timestamp and
+            // is refused. Throwing rolls the transaction back, leaving the
+            // name and its timestamp as they were.
+            $now = CarbonImmutable::now();
+            $nextChangeAt = DisplayNameChangePolicy::nextChangeAt($existing, $now);
+
+            if ($nextChangeAt !== null) {
+                throw new DisplayNameChangeRefused($nextChangeAt);
+            }
+
             $existing->display_name = $name->value;
+            $existing->display_name_changed_at = $now;
             $existing->save();
 
             return new SavedProfile($existing, created: false);

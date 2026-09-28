@@ -103,7 +103,7 @@ final class ProfileContractTest extends TestCase
         /** @var array<string, mixed> $put */
         $put = self::contractDocument()['paths']['/api/v1/me/profile']['put'];
 
-        self::assertSame([200, 201, 401, 403, 422], array_keys($put['responses']));
+        self::assertSame([200, 201, 401, 403, 409, 422], array_keys($put['responses']));
     }
 
     public function test_the_read_documents_a_definitive_404(): void

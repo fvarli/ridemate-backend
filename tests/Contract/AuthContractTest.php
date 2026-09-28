@@ -250,7 +250,7 @@ final class AuthContractTest extends TestCase
 
         self::assertSame([
             'Unauthenticated', 'Forbidden', 'ValidationFailed', 'NotFound', 'Conflict',
-            'SeatRequestConflict', 'TripConflict', 'ReviewConflict',
+            'SeatRequestConflict', 'TripConflict', 'ReviewConflict', 'ProfileConflict',
             'RegistrationCredentialRejected', 'RegistrationConflict',
             'RateLimited', 'InternalError',
         ], array_keys($responses));

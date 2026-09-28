@@ -23,6 +23,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $id
  * @property string $account_id
  * @property string $display_name
+ * @property CarbonImmutable|null $display_name_changed_at ADR 0007; never published
  * @property CarbonImmutable $created_at
  * @property CarbonImmutable $updated_at
  * @property-read Account $account
@@ -60,6 +61,7 @@ class Profile extends Model
     protected function casts(): array
     {
         return [
+            'display_name_changed_at' => 'immutable_datetime',
             'created_at' => 'immutable_datetime',
             'updated_at' => 'immutable_datetime',
         ];

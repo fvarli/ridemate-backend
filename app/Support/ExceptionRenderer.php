@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Support;
 
+use App\Profiles\DisplayNameChangeRefused;
 use App\Registration\RefusalReason as RegistrationRefusalReason;
 use App\Registration\RegistrationAdvanceRefused;
 use App\Registration\RegistrationCompletionRefused;
@@ -82,6 +83,16 @@ final class ExceptionRenderer
             // TRANSLATED rather than published. See self::registration().
             $e instanceof RegistrationAdvanceRefused,
             $e instanceof RegistrationCompletionRefused => self::registration($e->reason),
+            // ADR 0007. One reason, plus the instant a change becomes allowed
+            // so a client can say when rather than only that.
+            $e instanceof DisplayNameChangeRefused => [
+                ApiError::CONFLICT,
+                409,
+                [
+                    'reason' => DisplayNameChangeRefused::REASON,
+                    'next_change_at' => $e->nextChangeAt->toIso8601ZuluString(),
+                ],
+            ],
             $e instanceof AuthenticationException => [ApiError::UNAUTHENTICATED, 401, null],
             $e instanceof AuthorizationException => [ApiError::FORBIDDEN, 403, null],
             $e instanceof ModelNotFoundException => [ApiError::NOT_FOUND, 404, null],

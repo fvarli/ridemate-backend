@@ -1,8 +1,14 @@
 # 7. How often a member may change their display name
 
-**Status:** accepted (Phase 12), **not implemented**. A profile-hardening requirement for beta.
-Phase 11 ships an unrestricted `PUT /api/v1/me/profile`, and nothing in this document changes
-that yet.
+**Status:** accepted (Phase 12), **implemented**. `PUT /api/v1/me/profile` enforces it:
+`profiles.display_name_changed_at` records the last real change, `App\Profiles\DisplayNameChangePolicy`
+derives the decision from it and `created_at` under the profile's row lock, and a refusal is
+`409 conflict` with `details.reason = display_name_change_too_soon` and `details.next_change_at`.
+Boundaries are half-open: the correction window is `[created, created + 24h)`, and a change
+at exactly `next_change_at` succeeds. No name history is kept.
+
+The Consequences below are kept as written when this was accepted and not implemented; the
+open refusal status they describe was settled as `409`, not `429`.
 
 ## Context
 

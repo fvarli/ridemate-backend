@@ -94,6 +94,31 @@ final class SchemaAllowlistTest extends TestCase
     ];
 
     /**
+     * CARRIES WEIGHT. ADR 0007 records WHEN a name last changed, never what it
+     * was: no previous name, no correction flag or counter (both derive from
+     * the two timestamps), no stored initials, no verified or legal name.
+     */
+    public function test_profiles_keeps_no_name_history(): void
+    {
+        /** @var list<string> $columns */
+        $columns = DB::table('information_schema.columns')
+            ->where('table_schema', 'public')
+            ->where('table_name', 'profiles')
+            ->orderBy('column_name')
+            ->pluck('column_name')
+            ->all();
+
+        self::assertSame([
+            'account_id',
+            'created_at',
+            'display_name',
+            'display_name_changed_at',
+            'id',
+            'updated_at',
+        ], $columns);
+    }
+
+    /**
      * CARRIES WEIGHT. A review is five columns and a pair of timestamps.
      */
     public function test_reviews_holds_nothing_it_can_derive(): void

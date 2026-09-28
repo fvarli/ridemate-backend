@@ -117,6 +117,10 @@ another member. A row mixing credentials with public presentation forces every r
 columns by audience, which is how a phone number reaches a payload a stranger can see. Phase 11
 added a `profiles` table behind that boundary, holding the one thing another member is shown:
 a `display_name`, and the `initials` derived from it.
+Renaming is limited by `decisions/0007-display-name-change-policy.md`: creation is free, one
+correction within 24 hours of it, then one real change every 30 days, refused with `409` and
+the instant a change becomes allowed. `profiles.display_name_changed_at` records when, never
+what — no previous name is stored or returned.
 
 ### Credentials
 

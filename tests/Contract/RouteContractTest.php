@@ -763,7 +763,8 @@ final class RouteContractTest extends TestCase
 
         self::assertArrayHasKey('anyOf', $reason);
         self::assertArrayNotHasKey('oneOf', $reason);
-        // Four domains now — registration joined in Phase 18 S4e.
+        // Five domains now — registration joined in Phase 18 S4e, and the
+        // profile with ADR 0007's rename limit.
         // `id_already_used` is shared by two of them, which is a second reason
         // `oneOf` could never have worked here.
         self::assertSame([
@@ -771,6 +772,7 @@ final class RouteContractTest extends TestCase
             ['$ref' => '#/components/schemas/TripRefusalReason'],
             ['$ref' => '#/components/schemas/ReviewRefusalReason'],
             ['$ref' => '#/components/schemas/RegistrationRefusalReason'],
+            ['$ref' => '#/components/schemas/ProfileRefusalReason'],
         ], $reason['anyOf']);
 
         // Registration shares no string with any of them, and that is not an

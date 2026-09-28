@@ -639,6 +639,18 @@ paths:
         The owner comes from the credential. There is no field naming an
         account, and unknown fields are refused rather than ignored — including
         `initials`, which the server derives and a client may not set.
+
+        **Renaming is limited (ADR 0007); creating is not.** A new profile may
+        be corrected once within 24 hours of its creation, and that correction
+        does not count against the allowance that follows: one real change
+        every 30 days. A change the policy does not allow yet is a `409` naming
+        `display_name_change_too_soon`, with `next_change_at` — the instant
+        from which it will be allowed — and the profile is left exactly as it
+        was. Saving the name the profile already holds, after trimming, is not
+        a change: it answers `200` and spends nothing, so a retry stays safe.
+
+        The server decides. A client may show the time it was given; it must
+        not compute its own. No previous name appears in any response.
       requestBody:
         required: true
         content:
@@ -668,6 +680,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/ProfileConflict'
         '422':
           $ref: '#/components/responses/ValidationFailed'
 
@@ -1947,6 +1961,22 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    ProfileConflict:
+      description: |
+        The display name was changed too recently to change again yet.
+
+        `details.reason` is `display_name_change_too_soon`, and
+        `details.next_change_at` is the instant from which a change will be
+        allowed — a change at exactly that instant succeeds. Nothing about the
+        profile accompanies it: the caller already holds its current name, and
+        no previous name is ever returned.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     RegistrationCredentialRejected:
       description: |
         The registration credential is missing, malformed, unknown, expired, or
@@ -2191,12 +2221,13 @@ components:
                 is meaningful.
 
                 Field failures are keyed by field name with an array of
-                developer-facing messages. Two reserved keys carry a scalar
+                developer-facing messages. Three reserved keys carry a scalar
                 instead: `reason`, a stable discriminator for refusals a client
-                must handle differently, and `current_status`, the state of a
-                request the caller is already entitled to see. No field is ever
-                named `reason` or `current_status`, so the two shapes cannot
-                collide.
+                must handle differently; `current_status`, the state of a
+                request the caller is already entitled to see; and
+                `next_change_at`, when a refused display-name change becomes
+                allowed. No field is ever named `reason`, `current_status` or
+                `next_change_at`, so the two shapes cannot collide.
               properties:
                 reason:
                   description: |
@@ -2218,8 +2249,16 @@ components:
                     - $ref: '#/components/schemas/TripRefusalReason'
                     - $ref: '#/components/schemas/ReviewRefusalReason'
                     - $ref: '#/components/schemas/RegistrationRefusalReason'
+                    - $ref: '#/components/schemas/ProfileRefusalReason'
                 current_status:
                   $ref: '#/components/schemas/SeatRequestStatus'
+                next_change_at:
+                  type: string
+                  format: date-time
+                  description: |
+                    Only with `display_name_change_too_soon`: the UTC instant
+                    from which the display name may change. A client may show
+                    it; it must not count down to it or enforce it.
               additionalProperties:
                 type: array
                 items:
@@ -2546,6 +2585,14 @@ components:
         - not_fully_proven
         - account_already_exists
         - channel_already_bound
+
+    ProfileRefusalReason:
+      type: string
+      description: |
+        Why a display-name change was refused, as a stable machine string.
+        ADR 0007. Renaming it is a breaking contract change.
+      enum:
+        - display_name_change_too_soon
 
     ProfileEnvelope:
       type: object
