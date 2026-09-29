@@ -12,39 +12,65 @@ The Flutter client lives in a separate repository and develops against
 
 ## Status
 
-**Phase 12 — discovery.**
+**Pilot readiness.** Phases 9–15, 16b and 18 are complete; see `docs/architecture.md` for
+what each added.
 
 This service boots, connects to PostgreSQL, enables PostGIS, reports liveness and
 readiness, answers every error in one documented shape, carries a correlation id through
 its logs, and is held to a hand-written OpenAPI contract by its own tests. It authenticates
 members by phone number (Phase 9), publishes journeys (Phase 10), holds the name another
-member is shown (Phase 11), and answers a search for somebody else's journey (Phase 12).
+member is shown (Phase 11), answers a search for somebody else's journey (Phase 12), takes
+seat requests (Phase 13), records whether a journey was made (Phase 14), holds private
+reviews (Phase 15), runs weekday plans date by date (Phase 16b), and registers a member
+against a proven phone number and email address (Phase 18).
 
-Twelve endpoints exist and nothing else does:
+Thirty-two API endpoints exist, plus `GET /health` and `GET /ready`, and nothing else does:
 
 ```
-POST /api/v1/auth/otp             request a passcode
-POST /api/v1/auth/otp/verify      exchange it for a session
-POST /api/v1/auth/refresh         rotate the credential pair
-POST /api/v1/auth/logout          end the session
-GET  /api/v1/me                   the caller's own account
-GET  /api/v1/me/profile           the caller's own profile
-PUT  /api/v1/me/profile           set the display name
-GET  /api/v1/places               the endpoint catalogue
-POST /api/v1/routes               publish a journey
-GET  /api/v1/routes/discover      find somebody else's, between two endpoints
-GET  /api/v1/me/routes            the caller's own journeys
-POST /api/v1/routes/{id}/cancel   withdraw one
+POST /api/v1/auth/otp                                         request a passcode
+POST /api/v1/auth/otp/verify                                  exchange it for a session
+POST /api/v1/auth/refresh                                     rotate the credential pair
+POST /api/v1/auth/logout                                      end the session
+POST /api/v1/registrations                                    begin a registration
+POST /api/v1/registrations/otp                                send a passcode on one channel
+POST /api/v1/registrations/otp/verify                         prove that channel
+POST /api/v1/registrations/complete                           turn it into an account
+GET  /api/v1/me                                               the caller's own account
+GET  /api/v1/me/profile                                       the caller's own profile
+PUT  /api/v1/me/profile                                       set the display name
+GET  /api/v1/me/routes                                        the caller's published journeys
+GET  /api/v1/me/journeys                                      dated journeys the caller can act on
+GET  /api/v1/me/seat-requests                                 what the caller has asked for
+GET  /api/v1/me/reviews                                       what others have said about them
+GET  /api/v1/places                                           the endpoint catalogue
+POST /api/v1/routes                                           publish a journey
+GET  /api/v1/routes/discover                                  find somebody else's
+POST /api/v1/routes/{id}/cancel                               withdraw one
+GET  /api/v1/routes/{id}/journeys/{date}                      one dated journey of one's own
+POST /api/v1/routes/{id}/journeys/{date}/trip/start           it is under way
+POST /api/v1/routes/{id}/journeys/{date}/trip/complete        it was made
+POST /api/v1/routes/{id}/journeys/{date}/trip/abort           it was abandoned
+POST /api/v1/routes/{id}/trip/start                           the undated form of the three above
+POST /api/v1/routes/{id}/trip/complete
+POST /api/v1/routes/{id}/trip/abort
+POST /api/v1/routes/{id}/seat-requests                        ask a driver for a seat
+GET  /api/v1/routes/{id}/seat-requests                        who has asked, on your journey
+POST /api/v1/seat-requests/{id}/accept                        give somebody a seat
+POST /api/v1/seat-requests/{id}/decline                       say no
+POST /api/v1/seat-requests/{id}/withdraw                      take back your own asking
+POST /api/v1/seat-requests/{id}/review                        rate a completed journey
 ```
 
-Registration and sign-in are the same call, deliberately: a verified number either belongs
-to an account or does not, and the server decides which — so asking cannot reveal who is
-already a member.
+Phone sign-in and first-time phone sign-up are the same `/auth/otp` call, deliberately: a
+verified number either belongs to an account or does not, and the server decides which — so
+asking cannot reveal who is already a member. The `/registrations` endpoints are the separate
+flow that proves an email address and a phone number before an account is created.
 
-Nine tables: `accounts`, `auth_sessions`, `auth_tokens`, `otp_challenges`, `profiles`,
-`places`, `routes`, and Laravel's `cache` and `cache_locks`. A test asserts that list
-exactly. **No** verification records, consents, trips, seat requests or messages — see
-`docs/architecture.md` for what each absence is waiting on.
+Thirteen tables: `accounts`, `auth_sessions`, `auth_tokens`, `otp_challenges`,
+`registrations`, `profiles`, `places`, `routes`, `seat_requests`, `trips`, `reviews`, and
+Laravel's `cache` and `cache_locks`. A test asserts that list exactly. **No** verification
+records, consents or messages — see `docs/architecture.md` for what each absence is waiting
+on.
 
 **Production sign-in is not operational until an SMS adapter is configured.** The default
 passcode sender refuses rather than discarding, so a deployment without one fails loudly
@@ -168,4 +194,5 @@ only what the service actually serves today.
 |---|---|
 | [`docs/architecture.md`](docs/architecture.md) | Stack, structure, identifiers, auth architecture, module roadmap, non-scope |
 | [`docs/api-conventions.md`](docs/api-conventions.md) | Versioning, naming, pagination, idempotency, errors, vocabulary boundary |
+| [`docs/pilot-deployment.md`](docs/pilot-deployment.md) | Pilot HTTPS deployment: environment, trusted proxies, rate limits, migrations, seeding, operator relay, pre-exposure checks |
 | [`docs/decisions/`](docs/decisions/) | Architecture decision records |

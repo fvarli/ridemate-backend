@@ -1,8 +1,8 @@
 # RideMate Backend — Architecture
 
-> **Status:** Phase 15 complete. The service boots, connects to PostgreSQL with PostGIS,
-> reports liveness and readiness, has one error contract, and is governed by a spec-first
-> OpenAPI document enforced by tests. **Authentication is real** (Phase 9: phone-first,
+> **Status:** Phases 9–15, 16b and 18 complete. The service boots, connects to PostgreSQL
+> with PostGIS, reports liveness and readiness, has one error contract, and is governed by a
+> spec-first OpenAPI document enforced by tests. **Authentication is real** (Phase 9: phone-first,
 > passwordless, rotating opaque credentials), **publication is real** (Phase 10: a member
 > publishes a journey, lists their own, and cancels one), **a member has a name** (Phase 11:
 > `display_name` and server-derived `initials`), **discovery is real** (Phase 12: a member
@@ -10,7 +10,10 @@
 > `decisions/0008-discovery-v1.md`), **asking for a seat is real** (Phase 13), **whether a
 > journey was made is real** (Phase 14) and **reviews are real** (Phase 15: one rating per
 > party per completed relationship, released only when both have written or the window has
-> closed).
+> closed). **Weekday plans run date by date** (Phase 16b: seat requests, trips and reviews
+> belong to one dated journey) and **a new account can be registered against a proven phone
+> number and email address** (Phase 18). Pilot sign-in is operator-relayed; see
+> `docs/pilot-deployment.md`.
 >
 > Everything else a rider would recognise — messaging, verification, Trust Score — does not
 > exist here yet. Where the client still shows it, it is drawing fixtures, and this document
@@ -61,13 +64,14 @@ do not import each other, mirroring the client's test-enforced "features never i
 other" rule. But a module directory with no modules in it is a naming convention pretending
 to be an architecture, and a cross-module lint rule with zero modules enforces nothing.
 
-Eight domains now exist, expressed as namespaces rather than a module framework:
+Ten domains now exist, expressed as namespaces rather than a module framework:
 `App\Auth`, `App\Otp` (Phase 9), `App\Routes` and `App\Places` (Phase 10), `App\Profiles`
-(Phase 11), `App\SeatRequests` (Phase 13), `App\Trips` (Phase 14) and `App\Reviews`
-(Phase 15). The dependency arrow is still one-way and shallow — each later domain reads the
-earlier ones, and nothing in Phase 9 knows any of them exist. `app/Modules/` still does not,
-because moving working namespaces into it would buy a directory name; it is worth revisiting
-when a genuine cycle appears
+(Phase 11), `App\SeatRequests` (Phase 13), `App\Trips` (Phase 14), `App\Reviews`
+(Phase 15), `App\Journeys` (Phase 16b) and `App\Registration` (Phase 18). The dependency
+arrow is still one-way and shallow — each later domain reads the earlier ones, and nothing
+in Phase 9 knows any of them exist. `app/Modules/` still does not, because moving working
+namespaces into it would buy a directory name; it is worth revisiting when a genuine cycle
+appears
 rather than when a third domain does.
 
 **No microservices, no message bus, no CQRS framework, no event sourcing, no Kubernetes.**
@@ -771,6 +775,16 @@ The limits that actually protect a member — one live challenge per destination
 the attempt cap — are counted from `otp_challenges` rows instead, because those must be exact and
 survive a restart. `$request->ip()` is used for the throttle key and never persisted.
 
+**Whose address that is** is configuration, not inference. Behind an HTTP reverse proxy the
+TCP peer is the proxy, so without trust every member shares one bucket. With too much trust,
+anyone chooses their own bucket by sending `X-Forwarded-For`. `RIDEMATE_TRUSTED_PROXIES` names
+the proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, as IP addresses or
+CIDR ranges. Unset trusts nobody. Wildcards, `/0` ranges and malformed entries are refused at
+boot. `App\Http\Middleware\TrustConfiguredProxies` replaces the framework's `TrustProxies`
+rather than configuring it, because the framework version trusts every peer whenever the
+client-written Host header names certain hosting providers. `TrustedProxyTest` holds both
+directions. Deployment guidance is in `docs/pilot-deployment.md`.
+
 **Four concepts stay separate**, as they have across the whole product: onboarding is a
 device-local flag on the client; authentication is a credential the server accepts;
 verification is identity checking; profile is presentation. Nothing couples them.
@@ -1426,7 +1440,7 @@ Still **not created**, each with a reason rather than an oversight:
   phases. (`seat_requests`, `trips` and `reviews` were on this list until Phases 13, 14 and
   15 created them.)
 
-`app/Modules` does not exist either — see *Structure*. Three namespaced domains with a
+`app/Modules` does not exist either — see *Structure*. Ten namespaced domains with a
 one-way dependency arrow do not yet justify moving working code into a framework for
 enforcing what is already true.
 

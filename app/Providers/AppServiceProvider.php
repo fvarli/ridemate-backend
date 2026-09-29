@@ -11,6 +11,7 @@ use App\Otp\Sms\LocalEchoSmsSender;
 use App\Otp\Sms\NullSmsSender;
 use App\Otp\Sms\OperatorRelaySmsSender;
 use App\Otp\Sms\SmsSender;
+use App\Support\TrustedProxies;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -94,6 +95,10 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        // Validated here so a malformed RIDEMATE_TRUSTED_PROXIES stops the
+        // deployment at boot rather than failing on the first request.
+        TrustedProxies::configured();
+
         $this->defineRateLimiters();
     }
 

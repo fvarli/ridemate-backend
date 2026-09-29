@@ -164,6 +164,27 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Trusted reverse proxies
+    |--------------------------------------------------------------------------
+    |
+    | The per-IP budgets above key on the client address, and behind a reverse
+    | proxy the TCP peer is the proxy. `trusted` names the proxies whose
+    | `X-Forwarded-For` and `X-Forwarded-Proto` are believed: a comma-separated
+    | list of IP addresses or CIDR ranges.
+    |
+    | Unset trusts nobody, which is the behaviour before this key existed and
+    | what local development needs. Wildcards and malformed entries are refused
+    | at boot rather than read as "trust nobody" or "trust everybody". The raw
+    | value is kept here and validated by `App\Support\TrustedProxies`.
+    |
+    */
+
+    'proxies' => [
+        'trusted' => env('RIDEMATE_TRUSTED_PROXIES'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Passcode delivery
     |--------------------------------------------------------------------------
     |
