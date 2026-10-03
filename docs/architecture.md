@@ -952,9 +952,10 @@ would make a working control inert.
 
 ⚠️ **`rule_no_pets` carries an explicit policy-review marker.** Connecting a "no pets" rule
 to real matching or eligibility may raise accessibility and non-discrimination
-considerations, and **legal, accessibility and product review is required before the pilot
-ships**. The column stores what the driver selected and the API returns it; nothing enforces
-eligibility from it.
+considerations, and **legal, accessibility and product review is required**. The column stores
+what the driver selected and the API returns it; nothing enforces eligibility from it. The owner
+has decided to keep it enabled for the internal pilot, so the review is an open future item
+rather than a pilot blocker (`docs/pilot-deployment.md` §0).
 
 This records a review requirement and **asserts no legal conclusion** — how any particular
 law applies to this use case is not a schema author's call, and no pet policy is invented

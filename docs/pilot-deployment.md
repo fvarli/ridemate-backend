@@ -1,9 +1,13 @@
 # Pilot deployment runbook
 
-How to put this service behind HTTPS for the invite-only pilot. It does **not** choose a host,
-a provider, a domain or a certificate authority, and nothing here provisions one. It assumes a
-Linux host with PHP 8.4, PostgreSQL 16 + PostGIS 3, a web server running PHP-FPM, and TLS
-terminated in front of the application.
+How to put this service behind HTTPS for the invite-only internal pilot: roughly 5–20 trusted
+testers, not a public release. It assumes the host described in §1 — a Linux host already
+serving other Laravel APIs, with nginx terminating TLS, PHP 8.4 FPM, and PostgreSQL 16 +
+PostGIS 3.
+
+> **Public repository.** This documents the procedure, not the host. Machine addresses, SSH
+> details, credentials and backup locations are deliberately absent. Host-specific values
+> appear as `<placeholder>` and are read from the server, never from Git.
 
 Every step has a check. Do not skip a check because the step before it printed nothing: several
 of the failure modes below look like success.
@@ -12,33 +16,190 @@ of the failure modes below look like success.
 
 * **Sign-in is operator-relayed.** No SMS is sent. `RIDEMATE_SMS_DRIVER=operator_relay` writes
   each passcode to a private directory, and an operator relays it to the invited tester. The
-  operator is the gate for who gets in; there is no allowlist in code. See §6.
+  operator is the gate for who gets in; there is no allowlist in code. See §7. A number's first
+  verified sign-in creates its account, so the pilot needs no separate registration step; the
+  app does not use the `/registrations` endpoints.
 * **A production SMS adapter does not exist.** That is still a production-readiness requirement
   and this runbook does not change it.
-* **Tracked separately, not addressed by this runbook:** the `rule_no_pets` ride rule, which
-  needs legal, product and accessibility review before the pilot; how an operator handles a
-  suspended member's pending, accepted and in-progress journeys; and the production SMS adapter.
+* **`rule_no_pets` stays enabled for the pilot.** It is existing behaviour, kept by owner
+  decision: a driver may mark a route "no pets", the API stores and returns the choice, and
+  nothing enforces eligibility from it. The policy-review marker in `docs/architecture.md`
+  remains open as a **future** legal, accessibility and product review item. It does not block
+  this deployment, and nothing here asserts a legal conclusion about it.
+* **Suspension semantics are final** (see `docs/architecture.md`, *Account status*):
+  * Suspending an account atomically marks it `suspended` **and** revokes its live sessions, in
+    one transaction. A sign-in racing the suspension is serialised by the same account-row
+    lock, so it can never open a session the revocation missed.
+  * A suspended driver's published routes are **excluded from passenger discovery**, and a new
+    seat request against one is refused with the same non-disclosing `404` as a route that
+    does not exist. The routes stay `published` in the database, and
+    `ridemate:account:restore` makes them discoverable again with no further step.
+  * Suspension does **not** cancel or decline pending requests, cancel accepted requests or
+    journeys, or change an in-progress trip or any trip state. A pending request stays pending
+    and its passenger may still withdraw it.
+  * Operator tooling for a suspended member's pending, accepted and in-progress objects is a
+    **separate future slice**. It is not part of this deployment.
 
-## 1. Environment
+## 1. Deployment target
 
-Start from `.env.example`. `.env` is never committed and is readable only by the deploy user
-and the web-server user. It must not sit under `public/`.
+| | |
+| --- | --- |
+| API hostname | `https://api.ridemate.ferzendervarli.com` |
+| Host | the existing shared production host that already serves the sibling Laravel APIs on `api.<project>.ferzendervarli.com` |
+| Stack | nginx (TLS) → PHP 8.4 FPM over a local socket → Laravel → PostgreSQL 16 + PostGIS |
+| Containers | none. RideMate does not use Docker in development or in production |
+| DNS | Cloudflare-managed zone |
+
+**The host is shared, and RideMate must not disturb it.** nginx serves unrelated applications
+and is reloaded, never restarted, and only after `nginx -t` passes. The host's default PHP is
+not 8.4. Name the runtime on every invocation (`/usr/bin/php8.4 artisan …`) and never switch the
+system PHP alternative.
+
+### What exists today, and what is still to be created
+
+Observed from the public side of the sibling APIs, not from a login on the host:
+
+* `api.<sibling>.ferzendervarli.com` resolves **directly to the origin**. The responses come from
+  `nginx` with no Cloudflare edge headers, so those records are **DNS-only (not proxied)**.
+* Their certificates are Let's Encrypt certificates on the origin, and plain HTTP answers `301`
+  to HTTPS.
+* `api.ridemate.ferzendervarli.com` has **no DNS record** yet (checked against the zone's
+  authoritative name servers). A local resolver may still answer for it. Some routers rewrite a
+  missing name to their own address, so always check against a public resolver.
+
+To be created, in this order, each a deliberate operator action:
+
+1. The DNS `A` record for `api.ridemate`, **DNS-only**, matching the sibling APIs (§2 explains
+   why the proxy mode matters).
+2. The PostgreSQL database, role and PostGIS extension (§5).
+3. The deployment directory, environment file and storage permissions (§1.1, §4).
+4. The PHP-FPM pool (§1.1).
+5. The nginx virtual host, then its certificate.
+
+### 1.1 Host layout to confirm at bootstrap
+
+These have **not** been read from the host. Confirm each one, read-only, before the first
+deployment, and record the real values on the host, not here:
+
+| Item | Target |
+| --- | --- |
+| Deployment directory | `<api-root>`, a Git checkout owned by the deployment account. Sibling convention: `/var/www/<project>` |
+| PHP-FPM | A **dedicated pool** for RideMate: its own OS user and its own socket under the host's PHP 8.4 FPM service. Not the shared `www-data` pool (see below) |
+| PostgreSQL | Server version 16.x. The `postgresql-16-postgis-3` package must be installed. It may not be, because no sibling uses PostGIS |
+| nginx | A RideMate-only server block. Its document root is `<api-root>/public` and PHP goes to RideMate's pool socket |
+
+**Why a dedicated FPM pool.** The operator relay writes live passcodes to disk, readable only by
+the PHP runtime's OS user (§7). If RideMate ran as the same user as the other applications on
+the host, any one of them could read RideMate's passcodes. A dedicated pool user keeps the relay
+directory, `.env` and `storage/` private to RideMate.
+
+## 2. HTTPS termination and trusted proxies
+
+nginx on the host terminates TLS for the API hostname, with the same Let's Encrypt mechanism the
+sibling APIs use. Port 80 redirects to HTTPS. The API is never served over plain HTTP.
+
+The client address matters because it is the key for every per-address rate limit.
+
+### The configuration for this host
+
+With the API record **DNS-only**, the request path is
+
+```
+client ──HTTPS──▶ nginx (origin, TLS) ──FastCGI, local socket──▶ PHP-FPM ──▶ Laravel
+```
+
+nginx hands requests straight to PHP-FPM, so PHP sees the real client as `REMOTE_ADDR`. No proxy
+forwards anything, so there is nothing to trust:
+
+```
+# RIDEMATE_TRUSTED_PROXIES   — leave UNSET
+```
+
+This value is **derived from the topology, not assumed**. With it unset, a client-supplied
+`X-Forwarded-For` is ignored entirely, so no client can choose its own rate-limit bucket.
+
+### If the record is ever switched to proxied
+
+That is a different topology, and it needs a deliberate decision, not a flag flip. Through
+Cloudflare's edge, every request reaches nginx from a Cloudflare address. With the setting still
+unset, every tester would share a handful of edge addresses and therefore the rate-limit budgets
+in §3. Before proxying:
+
+* either set `RIDEMATE_TRUSTED_PROXIES` to Cloudflare's **published** IPv4 and IPv6 ranges,
+  copied from Cloudflare at that time and never a wildcard. Cloudflare appends the client to
+  `X-Forwarded-For` and sets `X-Forwarded-Proto`, which are the only two headers believed;
+* or have nginx restore the client address from Cloudflare ranges only (`set_real_ip_from` +
+  `real_ip_header CF-Connecting-IP`) and keep the setting unset.
+
+Then repeat the client-address check in §8.
+
+### What the application enforces regardless
+
+Only `X-Forwarded-For` and `X-Forwarded-Proto` are believed. `X-Forwarded-Host`, `-Port` and
+`-Prefix` are ignored even from a trusted proxy.
+
+These values are refused at boot, so every artisan command and every request fails until the value is fixed:
+`*`, `**`, `REMOTE_ADDR`, `PRIVATE_SUBNETS`, any `/0` range, a host name, an empty entry and
+anything else that is not an IP address or a CIDR range. "Trust whoever connects" is safe only
+if the network guarantees the proxy is the only peer. That is a property of the host, and it
+stops being true the day someone opens a port.
+
+**The PHP-FPM socket must not be reachable except through nginx.** A local Unix socket, as
+above, satisfies this by construction.
+
+## 3. Rate limits for the pilot
+
+The budgets are per **address** per hour. Testers on one office Wi-Fi, or behind one carrier
+NAT, share an address and therefore share every budget. The defaults are unchanged in code; the
+pilot raises them through the environment.
+
+**The protections that matter for a member are not per address, and stay as they are.** These
+are: one live passcode per number, a 60-second resend cooldown, five verification attempts per
+passcode, and five passcodes per number per hour. All of them are counted in the database and
+none can be changed from the environment. Raising the address budgets does not weaken them.
+
+### Chosen pilot values
+
+Sized for the worst realistic case: the **whole pilot (up to 20 testers) on one network in the
+same hour**, as at a kickoff session, where several of them sign out and back in during the
+smoke test.
+
+| Key | Default | Pilot | Reasoning |
+|---|---|---|---|
+| `RIDEMATE_LIMIT_OTP_REQUEST` | 20 | **60** | About 3 passcode requests per tester per hour (first sign-in, a resend, a sign-in after sign-out). The default would stop a 20-person kickoff after about 7 people. |
+| `RIDEMATE_LIMIT_OTP_VERIFY` | 10 | **60** | The default is the tightest limit. Ten co-located testers signing in once exhaust it, and the eleventh is locked out for an hour. Guessing is still bounded per number: 5 attempts per passcode, 5 passcodes per hour. |
+| `RIDEMATE_LIMIT_REFRESH` | 30 | **120** | An active app refreshes at most once per 15-minute access lifetime, so up to 4 per device per hour: 4 × 20 = 80, plus headroom for app restarts and network retries. |
+| `RIDEMATE_LIMIT_REGISTRATION_*` | 10–20 | **defaults** | The pilot app does not call `/registrations`. Leave them alone. |
+
+The sibling APIs on this host use per-minute login budgets of the same or larger order (for
+example 5 per minute per address, about 300 per hour), so these pilot values are conservative by
+comparison.
+
+Values below 1, and values that are not numbers, refuse to boot. Revisit the numbers if the
+invite list grows beyond about 20, or if testers report `429` responses in a shared-network
+session.
+
+## 4. Environment
+
+Start from `.env.example`. `.env` is never committed. It is readable only by the deployment
+account and RideMate's FPM pool user, and it is not under `public/`.
 
 | Key | Pilot value | Why |
 |---|---|---|
 | `APP_ENV` | `production` | Several guards refuse to run anywhere else, or refuse only here. |
 | `APP_DEBUG` | `false` | **Required.** `true` renders exception traces, paths and configuration to any caller. |
-| `APP_KEY` | generated once: `php8.4 artisan key:generate --show`, then set by hand | Never reuse a development key. |
-| `APP_URL` | `https://<the API host>` | |
+| `APP_KEY` | generated once **on the host**: `/usr/bin/php8.4 artisan key:generate --show`, then set by hand | Never reuse a development key. It also keys the passcode hashes. |
+| `APP_URL` | `https://api.ridemate.ferzendervarli.com` | |
 | `APP_RELEASE` | the commit SHA being deployed | Reported by `/health` and every log line. |
 | `LOG_CHANNEL` / `LOG_LEVEL` | `json` / `info` | One structured line per request; no bodies or headers are ever logged. |
-| `DB_*` | the pilot database and its own role | Never a database another project uses. |
+| `DB_*` | RideMate's own database and role (§5) | Never a database another project uses. |
 | `CACHE_STORE` | `database` | **Required.** The rate limiter needs an atomic increment; the file store loses hits under concurrency. |
+| `QUEUE_CONNECTION` | `sync` | Nothing is queued. No worker unit exists or is needed. |
 | `RIDEMATE_SMS_DRIVER` | `operator_relay` | Pilot sign-in. The default, `null`, refuses every send. |
 | `RIDEMATE_SMS_OPERATOR_RELAY_ACKNOWLEDGED` | `true`, exactly | **Required with `operator_relay`.** Outside `local`/`testing` the driver refuses to resolve without it. |
-| `RIDEMATE_EMAIL_DRIVER` | leave unset (`null`) unless email delivery has been separately proven | See *Email delivery* in `docs/architecture.md`. |
-| `RIDEMATE_TRUSTED_PROXIES` | see §2 | Decides whose address the rate limits count. |
-| `RIDEMATE_LIMIT_*` | see §3 | |
+| `RIDEMATE_EMAIL_DRIVER` | leave unset (`null`) | The pilot app has no email path. See *Email delivery* in `docs/architecture.md`. |
+| `RIDEMATE_TRUSTED_PROXIES` | **unset** | §2. |
+| `RIDEMATE_LIMIT_OTP_REQUEST` / `_OTP_VERIFY` / `_REFRESH` | `60` / `60` / `120` | §3. |
 | `RIDEMATE_PILOT_TIMEZONE` / `RIDEMATE_PHONE_REGION` | defaults (`Europe/Istanbul` / `TR`) | Set only to state them explicitly. |
 
 Leave `RIDEMATE_ACCESS_TTL`, `RIDEMATE_REFRESH_TTL`, `RIDEMATE_SESSION_TTL` and
@@ -49,150 +210,261 @@ After any change to `.env`, rebuild the configuration cache. With a cached confi
 `.env` is not read at all:
 
 ```bash
-php8.4 artisan config:cache
+/usr/bin/php8.4 artisan config:cache
 ```
-
-## 2. HTTPS termination and trusted proxies
-
-TLS terminates in front of the application, at a web server or load balancer. The API is
-never served over plain HTTP to the internet. Redirect port 80 to HTTPS, or close it.
-
-The client address matters because it is the key for every per-address rate limit. Which
-setting is right depends on how PHP receives the request:
-
-**The web server hands requests straight to PHP-FPM (FastCGI), on the same host.** PHP already
-sees the real client as `REMOTE_ADDR`. Leave `RIDEMATE_TRUSTED_PROXIES` **unset**. Nothing is
-forwarded, so there is nothing to trust.
-
-**An HTTP reverse proxy or load balancer sits in front of the web server that runs the
-application.** PHP sees the proxy's address. Set `RIDEMATE_TRUSTED_PROXIES` to that proxy's
-address, as PHP sees it connect: one IP, a comma-separated list, or a CIDR range. The proxy must:
-
-* **append** the peer it saw to `X-Forwarded-For` (nginx: `$proxy_add_x_forwarded_for`), and
-* **overwrite** `X-Forwarded-Proto` with the scheme it actually received (nginx: `$scheme`).
-
-Only those two headers are believed. `X-Forwarded-Host`, `-Port` and `-Prefix` are ignored even
-from a trusted proxy.
-
-Refused at boot, so every artisan command and every request fails until the value is fixed:
-`*`, `**`, `REMOTE_ADDR`, `PRIVATE_SUBNETS`, any `/0` range, a host name, an empty entry and
-anything else that is not an IP address or a CIDR range. "Trust whoever connects" is safe only
-if the network guarantees the proxy is the only peer. That is a property of the host, and it
-stops being true the day someone opens a port.
-
-**The application's own listener must not be reachable except through the proxy.** Bind it to
-loopback or a private interface, or firewall it. A trusted range that also covers the public
-internet lets anyone choose their own address.
-
-## 3. Rate limits for a shared-address pilot
-
-The budgets are per **address** per hour. Testers on one office Wi-Fi, or behind one carrier
-NAT, share an address and therefore share every budget. The defaults are unchanged in code; a
-pilot that expects this raises them through the environment.
-
-The protections that matter for a member are **not** per address, and are not configurable
-from the environment: one live passcode per destination, a 60-second resend cooldown, five
-verification attempts, and five passcodes per destination per hour, all counted from the
-database. Raising the address budgets does not weaken them.
-
-To size the budgets, estimate **N**, the most testers expected behind a single address at once:
-
-| Key | Default | Consumed by | For N testers on one address |
-|---|---|---|---|
-| `RIDEMATE_LIMIT_REFRESH` | 30 | an active app can refresh at most once per access lifetime (15 min), up to 4/hour per device | at least `4 × N`, with headroom |
-| `RIDEMATE_LIMIT_OTP_REQUEST` | 20 | one per sign-in, plus resends | at least `2 × N` if everyone may sign in within the same hour |
-| `RIDEMATE_LIMIT_OTP_VERIFY` | 10 | one per sign-in, plus mistyped codes | at least `2 × N` |
-| `RIDEMATE_LIMIT_REGISTRATION_*` | 10–20 | the registration flow, if the pilot uses it | scale the same way |
-
-Values below 1, and values that are not numbers, refuse to boot. Record the chosen values
-alongside the deployment. They depend on the invite list, not on the code.
-
-## 4. Deploy the code
-
-```bash
-composer install --no-dev --optimize-autoloader
-php8.4 artisan config:cache
-php8.4 artisan route:cache
-```
-
-The web server's document root is `public/`, and nothing above it is served. `storage/` and
-`bootstrap/cache/` are writable by the web-server user and by nobody else who does not need them.
 
 ## 5. Database
 
-The pilot database is its own database with its own role. PostGIS must be installable; the
-extension itself is enabled by a migration.
+RideMate gets **its own database and its own role** on the host's PostgreSQL. It never shares a
+database or a role with another project.
 
-```bash
-php8.4 artisan migrate --force
+The application role is least-privilege, the same shape as the sibling APIs:
+
+```
+LOGIN · NOSUPERUSER · NOCREATEDB · NOCREATEROLE · NOINHERIT · NOREPLICATION
 ```
 
-`--force` is the non-interactive confirmation that `APP_ENV=production` demands. Then install
-the pilot place catalogue. It is reference data, not sample content: without it no journey can
-be published.
+Revoke `PUBLIC CONNECT` on the RideMate database, grant the RideMate role what it needs
+explicitly, and confirm the role cannot connect to any other project's database.
+
+**PostGIS needs a superuser exactly once.** The first migration runs
+`CREATE EXTENSION IF NOT EXISTS postgis`, which a non-superuser role cannot execute. At bootstrap,
+with the PostGIS package installed, an administrator creates it in the RideMate database:
 
 ```bash
-php8.4 artisan db:seed --class=PilotPlaceSeeder --force
+sudo -u postgres psql -d <ridemate-db> -c 'CREATE EXTENSION IF NOT EXISTS postgis;'
 ```
 
-The seed can be re-run safely. It inserts missing places, does nothing for identical ones, and
+From then on that migration is a no-op. The application role never needs superuser.
+
+Migrate, then install the pilot place catalogue:
+
+```bash
+/usr/bin/php8.4 artisan migrate --force --no-interaction
+/usr/bin/php8.4 artisan db:seed --class=PilotPlaceSeeder --force
+```
+
+`--force` is the non-interactive confirmation that `APP_ENV=production` demands. The place
+catalogue is reference data, not sample content: without it no journey can be published. The
+seed can be re-run safely. It inserts missing places, does nothing for identical ones, and
 **throws** if a place under a known slug has different data. That error means someone edited
 the catalogue, and a published route would silently move. Do not "fix" it by deleting rows.
 
-Nothing else is seeded. There are no demo accounts and no example routes.
+Nothing else is seeded. There are no demo accounts and no example routes. Never run
+`db:seed` without `--class`, and never run `migrate:fresh` against this database.
 
-## 6. Operator relay
+**Take a verified backup (§9) before every migration after the first.**
 
-The web server writes relay entries under `storage/app/operator-relay/` as **its own OS user**
-(for example `www-data`), in a `0700` directory with `0600` files. The operator therefore reads
-them as that same user:
+## 6. Deploy the code
 
 ```bash
-sudo -u www-data php8.4 artisan ridemate:otp:relay
+cd <api-root>
+git fetch origin
+git checkout --force <full 40-character SHA>      # an exact reviewed revision, never a branch
+/usr/bin/php8.4 /usr/local/bin/composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
+# backup (§9), then:
+/usr/bin/php8.4 artisan migrate --force --no-interaction
+/usr/bin/php8.4 artisan config:cache
+/usr/bin/php8.4 artisan route:cache
+sudo systemctl reload php8.4-fpm
+```
+
+The web server's document root is `public/`, and nothing above it is served. `storage/` and
+`bootstrap/cache/` are writable by RideMate's FPM pool user and by nobody else who does not
+need them.
+
+### Application rollback is not database restore
+
+These are two different operations. They are never coupled, and neither is automatic.
+
+* **Application rollback**: check out the previous SHA, rebuild the caches and reload FPM. This
+  is safe only when no migration ran, or when the migrations that ran are compatible with the
+  older code.
+* **Database restore**: replace data from a backup. It loses everything written since the
+  backup, so it is a planned, explicitly authorised operator decision (§9.4), never a reflex.
+
+**A failed migration never triggers a restore automatically.** If a migration fails, stop. The
+schema may be partly changed. A person chooses between a forward fix and a planned restore.
+Never run `migrate:rollback` in production: `down()` methods are destructive, and the PostGIS
+migration's `down()` is deliberately empty.
+
+### Planned automation
+
+Deployment is manual for the first pilot release. Automating it is a separate task. It should
+adopt the sibling Purrenade API's pipeline shape:
+
+* manual `workflow_dispatch` taking a full commit SHA;
+* a secret-free validation job checking that the SHA is on `main` and CI-green;
+* a `production` GitHub Environment with required reviewers;
+* concurrency that never cancels a run;
+* actions pinned by commit SHA, and job timeouts;
+* `known_hosts` provisioned out-of-band;
+* an unprivileged deployment account with an exact-command sudoers contract;
+* a root-owned, argument-free pre-migration backup helper;
+* reported failure boundaries, and no automatic rollback.
+
+It should not adopt a pipeline that deploys automatically on every green push, cancels runs in
+flight, or deploys a branch head instead of an exact SHA.
+
+## 7. Operator relay
+
+RideMate's PHP runtime writes relay entries under `storage/app/operator-relay/` as **its pool's
+OS user**, in a `0700` directory with `0600` files. The operator therefore reads them as that
+same user:
+
+```bash
+sudo -u <ridemate-pool-user> /usr/bin/php8.4 artisan ridemate:otp:relay
 ```
 
 Run it as a different user and the command cannot read the directory. **It then prints "No
 unexpired relay passcodes." rather than an error**, which looks like "nobody has asked yet".
 If a tester says a code was requested and the listing is empty, check the user first.
 
-Never widen the directory's permissions to make it readable by the deploy user; the sender
-resets it to `0700` on its next write regardless. The command is read-only, touches no
-database and logs nothing. Relay a code only to a number that was actually invited.
+Entries expire with the passcode (five minutes). Never widen the directory's permissions to make
+it readable by the deployment account; the sender resets it to `0700` on its next write
+regardless. The command is read-only, touches no database and logs nothing. Passcodes are never
+written to the application log. Relay a code only to a number that was actually invited.
 
-## 7. Verify
+The account commands an operator needs during the pilot already exist. They run as the same
+pool user:
 
 ```bash
-curl -fsS https://<host>/health     # {"status":"ok", "environment":"production", "release":"<sha>", ...}
-curl -fsS https://<host>/ready      # {"status":"ready","checks":{"database":"ok","postgis":"ok"}}
+sudo -u <ridemate-pool-user> /usr/bin/php8.4 artisan ridemate:account:suspend <phone>
+sudo -u <ridemate-pool-user> /usr/bin/php8.4 artisan ridemate:account:restore <phone>
+sudo -u <ridemate-pool-user> /usr/bin/php8.4 artisan ridemate:session:revoke <session-id>
+```
+
+## 8. Verify
+
+```bash
+curl -fsS https://api.ridemate.ferzendervarli.com/health   # {"status":"ok","environment":"production","release":"<sha>",...}
+curl -fsS https://api.ridemate.ferzendervarli.com/ready    # {"status":"ready","checks":{"database":"ok","postgis":"ok"}}
 ```
 
 `/ready` answers `503` with `not_ready` if either dependency fails, and never says why. The
 reason is in the log line the request wrote. `/health` never touches the database, so it can
 be up while `/ready` is down. Probe `/ready` to decide whether to send traffic.
 
-## 8. Security checks before exposing the API
+**Client address.** The application log does not record addresses. To confirm the topology in
+§2, compare nginx's access-log `$remote_addr` for a test request with the public address of the
+network it came from: they must match, and must not be a Cloudflare address. Then confirm two
+testers on **different** networks (for example Wi-Fi and mobile data) do not share a rate-limit
+budget.
+
+## 9. Backup and disposable-restore verification
+
+Backups contain personal data (phone numbers, names, journeys). They are secret-bearing
+artifacts: written to a root-restricted directory outside every Git checkout and outside
+`<api-root>`, never copied off the host casually, never pasted into a diagnostic.
+
+### 9.1 Take a backup
+
+`pg_dump` runs as the `postgres` OS user, which cannot traverse a root-only directory. Let it
+write to stdout and let root place the file:
+
+```bash
+BACKUP="<backup-dir>/ridemate-pre-migration-$(date -u +%Y%m%dT%H%M%SZ)-<short-sha>.dump"
+sudo -u postgres pg_dump --format=custom <ridemate-db> | sudo tee "$BACKUP" >/dev/null
+sudo chmod 600 "$BACKUP"
+```
+
+The name identifies the backup: database, purpose, UTC time, and the revision that was running
+when it was taken. `--format=custom` can be listed and restored selectively without being
+executed.
+
+### 9.2 Prove the backup is readable
+
+A backup that has not been listed is not a backup.
+
+```bash
+sudo test -s "$BACKUP"                                   # non-empty
+sudo pg_restore --list "$BACKUP" >/dev/null && echo readable
+sudo pg_restore --list "$BACKUP" | grep -E 'TABLE DATA public (accounts|routes|migrations)'
+```
+
+If any check fails, **do not migrate**. Fix the backup first.
+
+### 9.3 Restore into a disposable database
+
+This proves the archive restores into a working schema. It **never** touches the live database:
+the target is a new database with a name that cannot be mistaken for it. Never use
+`--clean` or `--create`, and never point `--dbname` at the live database.
+
+```bash
+CHECK_DB=ridemate_restore_check
+
+sudo -u postgres createdb "$CHECK_DB"
+sudo -u postgres psql -d "$CHECK_DB" -c 'CREATE EXTENSION IF NOT EXISTS postgis;'
+sudo cat "$BACKUP" | sudo -u postgres pg_restore --dbname="$CHECK_DB" --no-owner --no-acl --exit-on-error
+```
+
+`pg_restore` may print a notice that `postgis` already exists; `--exit-on-error` stops on
+anything real. Then compare the restored copy with the live database:
+
+```bash
+for DB in <ridemate-db> "$CHECK_DB"; do
+  sudo -u postgres psql -d "$DB" -Atc "select '$DB',
+    (select count(*) from migrations), (select max(batch) from migrations),
+    (select count(*) from accounts), (select count(*) from routes),
+    (select count(*) from places), PostGIS_Version()"
+done
+```
+
+The migration count and batch must match. The data counts must match for a backup taken just
+now, and may trail the live database only by writes made since the backup. PostGIS must answer.
+
+### 9.4 Clean up
+
+```bash
+sudo -u postgres dropdb "$CHECK_DB"      # the disposable copy ONLY — re-read the name first
+```
+
+Keep the backup file itself according to the retention the operator sets for `<backup-dir>`.
+
+### 9.5 Restoring the live database
+
+This is not part of any deployment step and is never automatic. It is a planned operator
+decision, made only when a forward fix is impossible. It discards every write since the backup,
+including testers' sessions, routes and requests. Before doing it: take a fresh backup of the
+current state, verify the chosen archive per §9.2–9.3, stop accepting traffic, and get explicit
+owner approval. Afterwards, rebuild caches and re-run §8 and a full sign-in.
+
+## 10. Pilot participation prerequisites
+
+* **Privacy / KVKK notice.** Every tester must receive and acknowledge the approved pilot
+  privacy/KVKK information notice **before** their number is invited or any passcode is relayed
+  to them. The notice text is owner/legal content and does not live in this repository. The
+  application has no in-app consent flow for the pilot. Nothing in this runbook is a statement
+  of legal compliance.
+* **Invitation.** The operator keeps the list of invited numbers. A passcode is relayed only to
+  a number on that list whose holder has acknowledged the notice.
+
+## 11. Security checks before exposing the API
 
 Tick every one before an invite goes out.
 
 - [ ] `APP_ENV=production` and `APP_DEBUG=false`, confirmed through the cached configuration
-      (`php8.4 artisan about --only=environment`), not only by reading `.env`.
-- [ ] `/health` reports `"environment":"production"`.
+      (`/usr/bin/php8.4 artisan about --only=environment`), not only by reading `.env`.
+- [ ] `/health` reports `"environment":"production"` and the deployed `release`.
 - [ ] An unknown path returns a JSON error with a `request_id` and **no** trace, file path or
-      exception class: `curl -s https://<host>/api/v1/does-not-exist`.
-- [ ] `https://<host>/.env` does not serve the file.
-- [ ] Plain `http://` does not serve the API; it redirects or is closed.
-- [ ] The application's listener is not reachable from outside except through the proxy
-      (§2). Try it from another network.
-- [ ] `RIDEMATE_TRUSTED_PROXIES` is unset, or lists only the proxy, and contains no range
-      that covers public addresses.
-- [ ] `CACHE_STORE=database`.
+      exception class: `curl -s https://api.ridemate.ferzendervarli.com/api/v1/does-not-exist`.
+- [ ] `https://api.ridemate.ferzendervarli.com/.env` does not serve the file.
+- [ ] Plain `http://` does not serve the API; it redirects to HTTPS.
+- [ ] The API DNS record is DNS-only and `RIDEMATE_TRUSTED_PROXIES` is unset (§2), or a
+      deliberate proxied configuration was chosen and verified.
+- [ ] The client-address check in §8 passed.
+- [ ] `CACHE_STORE=database`, and the §3 rate-limit values are set.
 - [ ] `RIDEMATE_SMS_DRIVER=operator_relay` **and** `RIDEMATE_SMS_OPERATOR_RELAY_ACKNOWLEDGED=true`.
       A sign-in request fails with a server error at the first send if the acknowledgement is
-      missing. Request a passcode for an invited number and confirm it appears in §6's listing.
-- [ ] `RIDEMATE_EMAIL_DRIVER` is unset unless email delivery was proven separately.
-- [ ] `storage/app/operator-relay/` is `0700` and owned by the web-server user.
-- [ ] The database role cannot reach any other project's database.
+      missing. Request a passcode for an invited number and confirm it appears in §7's listing.
+- [ ] `RIDEMATE_EMAIL_DRIVER` is unset.
+- [ ] `storage/app/operator-relay/` is `0700` and owned by RideMate's pool user, and that user
+      is not shared with another application.
+- [ ] The RideMate database role cannot reach any other project's database.
+- [ ] A backup was taken, listed and restored into a disposable database (§9).
 - [ ] `/ready` is `200`.
+- [ ] The privacy/KVKK notice prerequisite (§10) is in place.
+- [ ] No commit on the public remote carries AI attribution trailers (release boundary).
 
 ## A configuration mistake
 
@@ -201,4 +473,4 @@ that is intended. With a cached configuration it is caught earlier. `config:cach
 application to build the cache, so it fails on the bad value and leaves the previous, working
 cache in place. The running service keeps its old settings until `.env` is fixed and
 `config:cache` succeeds. Without a cached configuration, every request fails until the value is
-fixed. Re-check §7 after either.
+fixed. Re-check §8 after either.

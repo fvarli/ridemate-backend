@@ -194,5 +194,5 @@ only what the service actually serves today.
 |---|---|
 | [`docs/architecture.md`](docs/architecture.md) | Stack, structure, identifiers, auth architecture, module roadmap, non-scope |
 | [`docs/api-conventions.md`](docs/api-conventions.md) | Versioning, naming, pagination, idempotency, errors, vocabulary boundary |
-| [`docs/pilot-deployment.md`](docs/pilot-deployment.md) | Pilot HTTPS deployment: environment, trusted proxies, rate limits, migrations, seeding, operator relay, pre-exposure checks |
+| [`docs/pilot-deployment.md`](docs/pilot-deployment.md) | Pilot HTTPS deployment: environment, trusted proxies, rate limits, migrations, seeding, operator relay, backup and disposable restore, pilot prerequisites, pre-exposure checks |
 | [`docs/decisions/`](docs/decisions/) | Architecture decision records |

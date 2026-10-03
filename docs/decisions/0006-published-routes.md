@@ -95,6 +95,9 @@ server truth.
   and non-discrimination considerations, and legal, accessibility and product review is
   required before the pilot ships. **No legal conclusion is asserted here**, and no pet policy
   is invented.
+  *Superseded for the internal pilot:* the owner has decided to keep the rule enabled for the
+  pilot. The review stays open as a future item and no longer blocks the pilot
+  (`docs/pilot-deployment.md` §0).
 * Places being immutable is load-bearing, not incidental. Introducing place editing means
   revisiting snapshot semantics on `routes` **first**, not afterwards.
 * The cursor is encrypted rather than encoded, so "opaque" stays true under inspection. What
