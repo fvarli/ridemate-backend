@@ -1,5 +1,8 @@
 # Pilot deployment runbook
 
+> **Status:** prepared, not yet deployed. No production deployment has taken place; the first
+> one is a separate, explicitly authorised owner action.
+
 How to put this service behind HTTPS for the invite-only internal pilot: roughly 5–20 trusted
 testers, not a public release. It assumes the host described in §1 — a Linux host already
 serving other Laravel APIs, with nginx terminating TLS, PHP 8.4 FPM, and PostgreSQL 16 +
@@ -48,7 +51,7 @@ of the failure modes below look like success.
 | Host | the existing shared production host that already serves the sibling Laravel APIs on `api.<project>.ferzendervarli.com` |
 | Stack | nginx (TLS) → PHP 8.4 FPM over a local socket → Laravel → PostgreSQL 16 + PostGIS |
 | Containers | none. RideMate does not use Docker in development or in production |
-| DNS | Cloudflare-managed zone |
+| DNS | Cloudflare-managed zone, managed **manually by the owner** in Cloudflare. No tooling, script or API token creates or changes its records |
 
 **The host is shared, and RideMate must not disturb it.** nginx serves unrelated applications
 and is reloaded, never restarted, and only after `nginx -t` passes. The host's default PHP is
@@ -70,7 +73,7 @@ Observed from the public side of the sibling APIs, not from a login on the host:
 To be created, in this order, each a deliberate operator action:
 
 1. The DNS `A` record for `api.ridemate`, **DNS-only**, matching the sibling APIs (§2 explains
-   why the proxy mode matters).
+   why the proxy mode matters). The owner creates it by hand in Cloudflare.
 2. The PostgreSQL database, role and PostGIS extension (§5).
 3. The deployment directory, environment file and storage permissions (§1.1, §4).
 4. The PHP-FPM pool (§1.1).
@@ -83,7 +86,7 @@ deployment, and record the real values on the host, not here:
 
 | Item | Target |
 | --- | --- |
-| Deployment directory | `<api-root>`, a Git checkout owned by the deployment account. Sibling convention: `/var/www/<project>` |
+| Deployment directory | `<api-root>` = `/var/www/ridemate-backend` (owner decision, following the sibling convention `/var/www/<project>`), a Git checkout owned by the deployment account |
 | PHP-FPM | A **dedicated pool** for RideMate: its own OS user and its own socket under the host's PHP 8.4 FPM service. Not the shared `www-data` pool (see below) |
 | PostgreSQL | Server version 16.x. The `postgresql-16-postgis-3` package must be installed. It may not be, because no sibling uses PostGIS |
 | nginx | A RideMate-only server block. Its document root is `<api-root>/public` and PHP goes to RideMate's pool socket |
@@ -158,17 +161,17 @@ are: one live passcode per number, a 60-second resend cooldown, five verificatio
 passcode, and five passcodes per number per hour. All of them are counted in the database and
 none can be changed from the environment. Raising the address budgets does not weaken them.
 
-### Chosen pilot values
+### Owner-chosen pilot values
 
-Sized for the worst realistic case: the **whole pilot (up to 20 testers) on one network in the
-same hour**, as at a kickoff session, where several of them sign out and back in during the
-smoke test.
+The values are an owner decision. The reasoning checks them against the worst realistic case:
+the **whole pilot (up to 20 testers) on one network in the same hour**, as at a kickoff
+session, where several of them sign out and back in during the smoke test.
 
 | Key | Default | Pilot | Reasoning |
 |---|---|---|---|
-| `RIDEMATE_LIMIT_OTP_REQUEST` | 20 | **60** | About 3 passcode requests per tester per hour (first sign-in, a resend, a sign-in after sign-out). The default would stop a 20-person kickoff after about 7 people. |
-| `RIDEMATE_LIMIT_OTP_VERIFY` | 10 | **60** | The default is the tightest limit. Ten co-located testers signing in once exhaust it, and the eleventh is locked out for an hour. Guessing is still bounded per number: 5 attempts per passcode, 5 passcodes per hour. |
-| `RIDEMATE_LIMIT_REFRESH` | 30 | **120** | An active app refreshes at most once per 15-minute access lifetime, so up to 4 per device per hour: 4 × 20 = 80, plus headroom for app restarts and network retries. |
+| `RIDEMATE_LIMIT_OTP_REQUEST` | 20 | **50** | About 2.5 passcode requests per tester per hour: a first sign-in and one resend for all 20 (40), plus about 10 sign-ins after sign-out. The default would stop a 20-person kickoff after about 7 people. |
+| `RIDEMATE_LIMIT_OTP_VERIFY` | 10 | **50** | The default is the tightest limit. Ten co-located testers signing in once exhaust it, and the eleventh is locked out for an hour. 50 covers one sign-in plus one mistyped attempt each (40), with margin. Guessing is still bounded per number: 5 attempts per passcode, 5 passcodes per hour. |
+| `RIDEMATE_LIMIT_REFRESH` | 30 | **100** | An active app refreshes at most once per 15-minute access lifetime, so up to 4 per device per hour: 4 × 20 = 80, plus 20 of headroom for app restarts and network retries. |
 | `RIDEMATE_LIMIT_REGISTRATION_*` | 10–20 | **defaults** | The pilot app does not call `/registrations`. Leave them alone. |
 
 The sibling APIs on this host use per-minute login budgets of the same or larger order (for
@@ -177,7 +180,8 @@ comparison.
 
 Values below 1, and values that are not numbers, refuse to boot. Revisit the numbers if the
 invite list grows beyond about 20, or if testers report `429` responses in a shared-network
-session.
+session. The refresh headroom is the thinnest of the three, so a `429` on refresh is the first
+one to expect.
 
 ## 4. Environment
 
@@ -199,7 +203,7 @@ account and RideMate's FPM pool user, and it is not under `public/`.
 | `RIDEMATE_SMS_OPERATOR_RELAY_ACKNOWLEDGED` | `true`, exactly | **Required with `operator_relay`.** Outside `local`/`testing` the driver refuses to resolve without it. |
 | `RIDEMATE_EMAIL_DRIVER` | leave unset (`null`) | The pilot app has no email path. See *Email delivery* in `docs/architecture.md`. |
 | `RIDEMATE_TRUSTED_PROXIES` | **unset** | §2. |
-| `RIDEMATE_LIMIT_OTP_REQUEST` / `_OTP_VERIFY` / `_REFRESH` | `60` / `60` / `120` | §3. |
+| `RIDEMATE_LIMIT_OTP_REQUEST` / `_OTP_VERIFY` / `_REFRESH` | `50` / `50` / `100` | §3. |
 | `RIDEMATE_PILOT_TIMEZONE` / `RIDEMATE_PHONE_REGION` | defaults (`Europe/Istanbul` / `TR`) | Set only to state them explicitly. |
 
 Leave `RIDEMATE_ACCESS_TTL`, `RIDEMATE_REFRESH_TTL`, `RIDEMATE_SESSION_TTL` and
