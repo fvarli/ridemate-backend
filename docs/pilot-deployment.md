@@ -79,6 +79,35 @@ To be created, in this order, each a deliberate operator action:
 4. The PHP-FPM pool (§1.1).
 5. The nginx virtual host, then its certificate.
 
+### Database and account foundation
+
+Review the package transaction first, then run the foundation script from a
+trusted copy of the reviewed revision in a root-owned directory:
+
+```bash
+sudo apt-get -s install --no-install-recommends postgresql-16-postgis-3
+sudo env NEEDRESTART_SUSPEND=1 apt-get install --no-install-recommends postgresql-16-postgis-3
+sudo bash ./ops/bootstrap-root.sh
+```
+
+Confirm the package transaction avoids shared-service upgrades or restarts and
+fits the available disk. The environment flag suspends the automatic
+needrestart hook for this transaction. The script creates the restricted accounts, app
+directory, PostgreSQL role and database, and exact backup sudo rule. It
+validates RideMate peer access and cross-database denial and lists the initial
+backup archive. Before inviting users, perform the disposable restore check
+in §9.3. Set `DB_HOST=/var/run/postgresql`, `DB_PORT=5432`,
+`DB_DATABASE=ridemate` and `DB_USERNAME=ridemate`. Leave `DB_PASSWORD` and
+`DB_URL` unset. Run PHP database and Artisan deployment operations as the
+`ridemate` OS account so PostgreSQL can authenticate by peer identity.
+
+Review the FastCGI socket boundary before web activation. If nginx and any
+unrelated runtime share the same worker identity or socket access group,
+granting socket access to nginx also grants access to that runtime. Verify
+the denial from each sibling runtime identity before exposing RideMate. The
+foundation script leaves FastCGI, nginx, TLS and SSH key provisioning for
+that checkpoint.
+
 ### 1.1 Host layout to confirm at bootstrap
 
 These have **not** been read from the host. Confirm each one, read-only, before the first
