@@ -5,13 +5,29 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-[[ $EUID -eq 0 && $# -eq 0 ]] || { echo 'Run as root without arguments.' >&2; exit 1; }
+[[ $EUID -eq 0 && $# -le 1 ]] || { echo 'Run as root: bootstrap-root.sh [staging].' >&2; exit 1; }
 
-app=/var/www/ridemate-backend
-db=ridemate
+case ${1-production} in
+    staging)
+        app=/var/www/ridemate-staging
+        db=ridemate_stage
+        ;;
+    production)
+        app=/var/www/ridemate-backend
+        db=ridemate
+        ;;
+    *)
+        echo 'Run as root: bootstrap-root.sh [staging].' >&2
+        exit 1
+        ;;
+esac
+
+runtime=$db # OS identity must match the PostgreSQL peer role.
+deployer="$runtime-deploy"
 hba=/etc/postgresql/16/main/pg_hba.conf
-backup=/usr/local/sbin/ridemate-backup
-sudoers=/etc/sudoers.d/ridemate-deploy
+backup="/usr/local/sbin/$db-backup"
+destination="/var/backups/$db"
+sudoers="/etc/sudoers.d/$deployer"
 socket_dir=/var/run/postgresql
 
 unset PGHOST PGHOSTADDR PGDATABASE PGUSER PGPASSWORD PGPASSFILE PGOPTIONS PGSERVICE PGSERVICEFILE PGPORT
@@ -36,37 +52,41 @@ pg() {
     exit 1
 }
 
-id ridemate >/dev/null 2>&1 ||
-    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ridemate
-id ridemate-deploy >/dev/null 2>&1 ||
-    useradd --create-home --user-group --groups ridemate --shell /bin/bash ridemate-deploy
-[[ $(getent passwd ridemate | cut -d: -f7) == /usr/sbin/nologin ]]
-[[ $(id -gn ridemate) == ridemate && $(id -gn ridemate-deploy) == ridemate-deploy ]]
-[[ $(id -nG ridemate) == ridemate && $(id -nG ridemate-deploy) == 'ridemate-deploy ridemate' ]]
+id "$runtime" >/dev/null 2>&1 ||
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$runtime"
+id "$deployer" >/dev/null 2>&1 ||
+    useradd --create-home --user-group --groups "$runtime" --shell /bin/bash "$deployer"
+[[ $(getent passwd "$runtime" | cut -d: -f7) == /usr/sbin/nologin ]]
+[[ $(id -gn "$runtime") == "$runtime" && $(id -gn "$deployer") == "$deployer" ]]
+[[ $(id -nG "$runtime") == "$runtime" && $(id -nG "$deployer") == "$deployer $runtime" ]]
 [[ ! -L $app ]]
 if [[ -e $app ]]; then
-    [[ $(stat -c '%U:%G:%a' "$app") == ridemate-deploy:ridemate:2750 ]]
+    [[ $(stat -c '%U:%G:%a' "$app") == "$deployer:$runtime:2750" ]]
 else
-    install -d -m 2750 -o ridemate-deploy -g ridemate "$app"
+    install -d -m 2750 -o "$deployer" -g "$runtime" "$app"
 fi
 
 # PG16 uses the first matching HBA rule. Keep the RideMate rules ahead of
 # generic peer and TCP rules without changing how sibling roles reach sibling DBs.
-cat > "$work/hba-block" <<'HBA'
-# BEGIN RIDEMATE MANAGED RULES
-local ridemate postgres peer
-local ridemate ridemate peer
-local all ridemate reject
-local ridemate all reject
-host all ridemate 0.0.0.0/0 reject
-host all ridemate ::/0 reject
-host ridemate all 0.0.0.0/0 reject
-host ridemate all ::/0 reject
-# END RIDEMATE MANAGED RULES
+# Retain the original production marker so existing installs can rerun.
+marker='RIDEMATE MANAGED RULES'
+[[ $db != ridemate_stage ]] || marker='RIDEMATE STAGING MANAGED RULES'
+cat > "$work/hba-block" <<HBA
+# BEGIN $marker
+local $db postgres peer
+local $db $db peer
+local all $db reject
+local $db all reject
+host all $db 0.0.0.0/0 reject
+host all $db ::/0 reject
+host $db all 0.0.0.0/0 reject
+host $db all ::/0 reject
+# END $marker
 HBA
 
-if ! head -n "$(wc -l < "$work/hba-block")" "$hba" | cmp -s "$work/hba-block" -; then
-    if grep -q 'RIDEMATE MANAGED RULES' "$hba"; then
+sed -n "/^# BEGIN $marker\$/,/^# END $marker\$/p" "$hba" > "$work/hba-existing"
+if ! cmp -s "$work/hba-block" "$work/hba-existing"; then
+    if grep -q "$marker" "$hba"; then
         echo 'Existing RideMate HBA block differs. Review it before rerunning.' >&2
         exit 1
     fi
@@ -86,39 +106,44 @@ if ! head -n "$(wc -l < "$work/hba-block")" "$hba" | cmp -s "$work/hba-block" -;
     fi
 fi
 
-pg -d postgres <<'SQL'
+pg -d postgres -v "db=$db" <<'SQL'
+SELECT set_config('ridemate.bootstrap_db', :'db', false);
 DO $$
+DECLARE
+    target text := current_setting('ridemate.bootstrap_db');
 BEGIN
     IF EXISTS (
         SELECT FROM pg_auth_members
-        WHERE roleid = to_regrole('ridemate') OR member = to_regrole('ridemate')
+        WHERE roleid = to_regrole(target) OR member = to_regrole(target)
     ) THEN
         RAISE EXCEPTION 'Review existing RideMate role memberships before bootstrap';
     END IF;
-    IF EXISTS (SELECT FROM pg_database WHERE datname = 'ridemate' AND datdba <> 'postgres'::regrole) THEN
-        RAISE EXCEPTION 'Review ownership of the existing RideMate database before bootstrap';
+    IF EXISTS (
+        SELECT FROM pg_database WHERE datname = target
+        AND (datdba <> 'postgres'::regrole OR pg_encoding_to_char(encoding) <> 'UTF8')
+    ) THEN
+        RAISE EXCEPTION 'Review existing RideMate database ownership or encoding before bootstrap';
     END IF;
 END
 $$;
-SELECT 'CREATE ROLE ridemate' WHERE NOT EXISTS (
-    SELECT FROM pg_roles WHERE rolname = 'ridemate'
+SELECT format('CREATE ROLE %I', :'db') WHERE NOT EXISTS (
+    SELECT FROM pg_roles WHERE rolname = :'db'
 ) \gexec
-SELECT 'CREATE DATABASE ridemate OWNER postgres' WHERE NOT EXISTS (
-    SELECT FROM pg_database WHERE datname = 'ridemate'
-) \gexec
-REVOKE ALL ON DATABASE ridemate FROM PUBLIC;
-GRANT CONNECT, TEMPORARY ON DATABASE ridemate TO ridemate;
-ALTER ROLE ridemate LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL;
+SELECT format('CREATE DATABASE %I OWNER postgres TEMPLATE template0 ENCODING %L', :'db', 'UTF8')
+WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db') \gexec
+REVOKE ALL ON DATABASE :"db" FROM PUBLIC;
+GRANT CONNECT, TEMPORARY ON DATABASE :"db" TO :"db";
+ALTER ROLE :"db" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL;
 SQL
 
-pg -d "$db" <<'SQL'
+pg -d "$db" -v "db=$db" <<'SQL'
 CREATE EXTENSION IF NOT EXISTS postgis;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-GRANT USAGE, CREATE ON SCHEMA public TO ridemate;
+GRANT USAGE, CREATE ON SCHEMA public TO :"db";
 SQL
 
 as_app() {
-    runuser -u ridemate -- psql -X -w -At -h "$socket_dir" -p 5432 -U ridemate "$@"
+    runuser -u "$runtime" -- psql -X -w -At -h "$socket_dir" -p 5432 -U "$db" "$@"
 }
 [[ $(as_app -d "$db" -c 'SELECT PostGIS_Version()') == *'USE_GEOS='* ]]
 if as_app -d postgres -c 'SELECT 1' >/dev/null 2>"$work/peer-denial" ||
@@ -127,30 +152,29 @@ if as_app -d postgres -c 'SELECT 1' >/dev/null 2>"$work/peer-denial" ||
     exit 1
 fi
 
-[[ ! -L /var/backups/ridemate && ! -L $backup && ! -L $sudoers ]]
-install -d -o root -g root -m 0700 /var/backups/ridemate
-cat > "$work/backup" <<'BACKUP'
-#!/usr/bin/env bash
+[[ ! -L $destination && ! -L $backup && ! -L $sudoers ]]
+install -d -o root -g root -m 0700 "$destination"
+printf '#!/usr/bin/env bash\ndb=%q\ndest=%q\n' "$db" "$destination" > "$work/backup"
+cat >> "$work/backup" <<'BACKUP'
 set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 [[ $EUID -eq 0 && $# -eq 0 ]] || exit 64
-dest=/var/backups/ridemate
 [[ ! -L $dest && $(stat -c '%u:%a' "$dest") == 0:700 ]]
 temp=$(mktemp "$dest/.ridemate-XXXXXXXX")
 trap 'rm -f -- "$temp"' EXIT
-runuser -u postgres -- pg_dump -w -h /var/run/postgresql -p 5432 --format=custom --dbname=ridemate > "$temp"
+runuser -u postgres -- pg_dump -w -h /var/run/postgresql -p 5432 --format=custom --dbname="$db" > "$temp"
 test -s "$temp"
 pg_restore --list "$temp" >/dev/null
-name="ridemate-pre-migration-$(date -u +%Y%m%dT%H%M%SZ)-${temp##*-}.dump"
+name="$db-pre-migration-$(date -u +%Y%m%dT%H%M%SZ)-${temp##*-}.dump"
 mv -T -- "$temp" "$dest/$name"
 printf 'Readable RideMate backup: %s\n' "$name"
 BACKUP
 install -o root -g root -m 0755 "$work/backup" "$backup"
-printf '%s\n' 'ridemate-deploy ALL=(root) NOPASSWD: /usr/local/sbin/ridemate-backup ""' > "$work/sudoers"
+printf '%s ALL=(root) NOPASSWD: %s ""\n' "$deployer" "$backup" > "$work/sudoers"
 visudo -cf "$work/sudoers"
 install -o root -g root -m 0440 "$work/sudoers" "$sudoers"
 
-runuser -u ridemate-deploy -- sudo -n "$backup"
-printf '%s\n' 'RideMate database, peer access, cross-database denial and backup verified.'
+runuser -u "$deployer" -- sudo -n "$backup"
+printf '%s peer access, cross-database denial and backup verified.\n' "$db"

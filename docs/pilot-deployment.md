@@ -4,9 +4,9 @@
 > one is a separate, explicitly authorised owner action.
 
 How to put this service behind HTTPS for the invite-only internal pilot: roughly 5–20 trusted
-testers, not a public release. It assumes the host described in §1 — a Linux host already
-serving other Laravel APIs, with nginx terminating TLS, PHP 8.4 FPM, and PostgreSQL 16 +
-PostGIS 3.
+testers, not a public release. The pilot runs on a dedicated Linux host with nginx terminating TLS, PHP 8.4 FPM,
+and PostgreSQL 16 with PostGIS 3. The shared development host can run private,
+synthetic-data staging as described in §1.2.
 
 > **Public repository.** This documents the procedure, not the host. Machine addresses, SSH
 > details, credentials and backup locations are deliberately absent. Host-specific values
@@ -48,36 +48,23 @@ of the failure modes below look like success.
 | | |
 | --- | --- |
 | API hostname | `https://api.ridemate.ferzendervarli.com` |
-| Host | the existing shared production host that already serves the sibling Laravel APIs on `api.<project>.ferzendervarli.com` |
+| Host | dedicated RideMate VPS, Ubuntu 24.04 LTS, at least 2 GB RAM, 25 GB SSD recommended, public IPv4 and inbound SSH/HTTP/HTTPS |
 | Stack | nginx (TLS) → PHP 8.4 FPM over a local socket → Laravel → PostgreSQL 16 + PostGIS |
 | Containers | none. RideMate does not use Docker in development or in production |
 | DNS | Cloudflare-managed zone, managed **manually by the owner** in Cloudflare. No tooling, script or API token creates or changes its records |
 
-**The host is shared, and RideMate must not disturb it.** nginx serves unrelated applications
-and is reloaded, never restarted, and only after `nginx -t` passes. The host's default PHP is
-not 8.4. Name the runtime on every invocation (`/usr/bin/php8.4 artisan …`) and never switch the
-system PHP alternative.
+On the dedicated host, run `nginx -t` and validate the PHP 8.4 FPM configuration
+before reloading either service. Invoke PHP 8.4 explicitly and leave the system
+alternative alone.
 
-### What exists today, and what is still to be created
-
-Observed from the public side of the sibling APIs, not from a login on the host:
-
-* `api.<sibling>.ferzendervarli.com` resolves **directly to the origin**. The responses come from
-  `nginx` with no Cloudflare edge headers, so those records are **DNS-only (not proxied)**.
-* Their certificates are Let's Encrypt certificates on the origin, and plain HTTP answers `301`
-  to HTTPS.
-* `api.ridemate.ferzendervarli.com` has **no DNS record** yet (checked against the zone's
-  authoritative name servers). A local resolver may still answer for it. Some routers rewrite a
-  missing name to their own address, so always check against a public resolver.
-
-To be created, in this order, each a deliberate operator action:
-
-1. The DNS `A` record for `api.ridemate`, **DNS-only**, matching the sibling APIs (§2 explains
-   why the proxy mode matters). The owner creates it by hand in Cloudflare.
-2. The PostgreSQL database, role and PostGIS extension (§5).
-3. The deployment directory, environment file and storage permissions (§1.1, §4).
-4. The PHP-FPM pool (§1.1).
-5. The nginx virtual host, then its certificate.
+1. Bring up the dedicated host and its PostgreSQL/PostGIS and PHP 8.4 packages.
+2. Create the PostgreSQL database, role and PostGIS extension (§5).
+3. Prepare the deployment directory, environment file and storage permissions (§1.1, §4).
+4. Install the dedicated PHP-FPM pool. Verify socket access is restricted to nginx
+   and administrators, with no unrelated application running as nginx's worker UID.
+5. Validate the RideMate HTTP vhost at the new address using the production host header.
+6. Ask the owner to point the DNS-only `api.ridemate` A record to the dedicated address.
+   Check a public resolver, issue the certificate, then verify HTTP redirects and HTTPS.
 
 ### Database and account foundation
 
@@ -110,8 +97,8 @@ that checkpoint.
 
 ### 1.1 Host layout to confirm at bootstrap
 
-These have **not** been read from the host. Confirm each one, read-only, before the first
-deployment, and record the real values on the host, not here:
+Confirm these targets before the first production deployment. Record server-specific values
+in the operator inventory:
 
 | Item | Target |
 | --- | --- |
@@ -124,6 +111,128 @@ deployment, and record the real values on the host, not here:
 the PHP runtime's OS user (§7). If RideMate ran as the same user as the other applications on
 the host, any one of them could read RideMate's passcodes. A dedicated pool user keeps the relay
 directory, `.env` and `storage/` private to RideMate.
+
+### 1.2 Private shared-host staging
+
+Use only synthetic phone numbers, accounts, routes and other test data. The shared
+host's nginx and sibling PHP runtimes use the same OS identity. Keep the staging
+listener on loopback and reach it through an authenticated SSH tunnel. Other
+processes on that host can reach loopback. The tunnel is for controlled development
+and device testing. Production uses the dedicated host above.
+
+**Owner foundation.** Confirm available disk and memory, review the PostGIS package
+simulation in §1, then install the package and run this from a root-owned copy of the
+reviewed SHA:
+
+```bash
+sudo bash ./ops/bootstrap-root.sh staging
+```
+
+This creates OS and PostgreSQL identity `ridemate_stage`, checkout owner
+`ridemate_stage-deploy`, a UTF-8 database `ridemate_stage`, and the
+`/var/www/ridemate-staging` checkout directory. Its backup helper writes to
+`/var/backups/ridemate_stage`. There are no changes to nginx, PHP-FPM, public DNS or
+firewall policy. The PostgreSQL HBA change is restricted to the staging database and role.
+
+**First manual deploy.** Run these from an owner shell on the host. Select a
+CI-green full SHA from the canonical public backend repository. Before a repeat
+deployment stop the existing foreground staging process, and require a clean
+checkout (including untracked files other than ignored application files).
+
+```bash
+set -e
+case "$SHA" in (*[!0-9a-f]*|'') exit 1;; esac
+test "${#SHA}" -eq 40
+cd /var/www/ridemate-staging
+umask 027
+as_deploy() { sudo -u ridemate_stage-deploy -- "$@"; }
+as_stage() { sudo -u ridemate_stage -- "$@"; }
+# First checkout only. Set ORIGIN to the canonical HTTPS Git URL.
+test -d .git || as_deploy git clone --no-checkout "$ORIGIN" .
+test "$(as_deploy git remote get-url origin)" = "$ORIGIN"
+# With a first --no-checkout clone the index is empty until checkout.
+first_checkout=1
+if test -e .git/index; then
+    test -z "$(as_deploy git status --porcelain)"
+    first_checkout=0
+fi
+as_deploy git fetch origin main
+as_deploy git merge-base --is-ancestor "$SHA" refs/remotes/origin/main
+as_deploy git checkout --detach "$SHA"
+as_deploy /usr/bin/php8.4 /usr/local/bin/composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader --no-scripts
+if test "$first_checkout" -eq 1; then
+    # Give Git read access to its tracked placeholder files. Do this before
+    # the runtime creates any caches, logs or relay data.
+    sudo chown -R ridemate_stage:ridemate_stage-deploy storage bootstrap/cache
+    sudo chmod -R u+rwX,g+rX,o-rwx storage bootstrap/cache
+fi
+```
+
+For the first deploy, create the private environment file with
+`sudo install -o ridemate_stage -g ridemate_stage -m 0600 .env.example .env`,
+then edit it in place. Generate the key with the Artisan
+command below only on initial setup. For later deployments edit only `APP_RELEASE`
+to match the new SHA. Leave `DB_PASSWORD`, `DB_URL`, `RIDEMATE_TRUSTED_PROXIES` and
+`RIDEMATE_EMAIL_DRIVER` unset. Keep the existing default locality and per-number
+OTP limits.
+
+```dotenv
+APP_ENV=staging
+APP_DEBUG=false
+APP_URL=http://127.0.0.1:18083
+APP_RELEASE=<full-deployed-sha>
+DB_CONNECTION=pgsql
+DB_HOST=/var/run/postgresql
+DB_PORT=5432
+DB_DATABASE=ridemate_stage
+DB_USERNAME=ridemate_stage
+CACHE_STORE=database
+QUEUE_CONNECTION=sync
+LOG_CHANNEL=json
+LOG_LEVEL=info
+RIDEMATE_SMS_DRIVER=operator_relay
+RIDEMATE_SMS_OPERATOR_RELAY_ACKNOWLEDGED=true
+RIDEMATE_LIMIT_OTP_REQUEST=50
+RIDEMATE_LIMIT_OTP_VERIFY=50
+RIDEMATE_LIMIT_REFRESH=100
+```
+
+```bash
+as_stage /usr/bin/php8.4 artisan optimize:clear --except=cache
+as_stage /usr/bin/php8.4 artisan package:discover
+# First deploy only, with a fresh .env and empty APP_KEY:
+as_stage /usr/bin/php8.4 artisan key:generate --force
+as_deploy sudo -n /usr/local/sbin/ridemate_stage-backup
+as_stage /usr/bin/php8.4 artisan migrate --force --no-interaction
+as_stage /usr/bin/php8.4 artisan db:seed --class=PilotPlaceSeeder --force --no-interaction
+as_stage /usr/bin/php8.4 artisan config:cache
+as_stage /usr/bin/php8.4 artisan route:cache
+as_stage /usr/bin/php8.4 artisan migrate:status --no-interaction
+as_stage /usr/bin/php8.4 artisan serve --host=127.0.0.1 --port=18083 --tries=1 --no-reload
+```
+
+Run the staging process in the foreground as needed and stop it when the test ends.
+Keep relay output in the operator's private terminal. The Laravel development server
+and its loopback listener are for staging only.
+
+On the developer workstation, use the existing authorized SSH identity with verified
+host keys. Leave the tunnel on loopback:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18083:127.0.0.1:18083 <authorized-staging-ssh-host>
+curl -fsS http://127.0.0.1:18083/health
+curl -fsS http://127.0.0.1:18083/ready
+```
+
+Confirm `staging`, the exact SHA and both dependency checks. Confirm invalid input
+has an error code and request ID, and an unauthenticated `/api/v1/me` returns 401.
+Use synthetic driver, passenger and unrelated-account identities for sign-in,
+refresh, logout, publish, discovery, request, accept, trip start/complete and review.
+Confirm the unrelated account cannot mutate the request. Suspend and restore the
+driver from the private operator shell and verify session revocation and discovery.
+Verify the OTP cooldown, archive readability and a restore into a distinct disposable
+UTF-8 database as in §9.3. Treat the SSH staging tunnel as a single source IP for
+rate limiting and run any threshold tests away from concurrent testers.
 
 ## 2. HTTPS termination and trusted proxies
 
@@ -176,8 +285,9 @@ anything else that is not an IP address or a CIDR range. "Trust whoever connects
 if the network guarantees the proxy is the only peer. That is a property of the host, and it
 stops being true the day someone opens a port.
 
-**The PHP-FPM socket must not be reachable except through nginx.** A local Unix socket, as
-above, satisfies this by construction.
+**Restrict direct socket access to the nginx worker identity.** Check the socket owner, group
+and mode, and verify that unrelated runtime identities are denied. A shared worker UID cannot
+provide this boundary.
 
 ## 3. Rate limits for the pilot
 
@@ -221,7 +331,7 @@ account and RideMate's FPM pool user, and it is not under `public/`.
 |---|---|---|
 | `APP_ENV` | `production` | Several guards refuse to run anywhere else, or refuse only here. |
 | `APP_DEBUG` | `false` | **Required.** `true` renders exception traces, paths and configuration to any caller. |
-| `APP_KEY` | generated once **on the host**: `/usr/bin/php8.4 artisan key:generate --show`, then set by hand | Never reuse a development key. It also keys the passcode hashes. |
+| `APP_KEY` | Generated once into the private host `.env` with `/usr/bin/php8.4 artisan key:generate --force` as the runtime user | Use a dedicated production key. It also keys the passcode hashes. |
 | `APP_URL` | `https://api.ridemate.ferzendervarli.com` | |
 | `APP_RELEASE` | the commit SHA being deployed | Reported by `/health` and every log line. |
 | `LOG_CHANNEL` / `LOG_LEVEL` | `json` / `info` | One structured line per request; no bodies or headers are ever logged. |
@@ -251,7 +361,7 @@ After any change to `.env`, rebuild the configuration cache. With a cached confi
 RideMate gets **its own database and its own role** on the host's PostgreSQL. It never shares a
 database or a role with another project.
 
-The application role is least-privilege, the same shape as the sibling APIs:
+The application role is least-privilege, restricted to the RideMate database:
 
 ```
 LOGIN · NOSUPERUSER · NOCREATEDB · NOCREATEROLE · NOINHERIT · NOREPLICATION
@@ -323,8 +433,9 @@ migration's `down()` is deliberately empty.
 
 ### Planned automation
 
-Deployment is manual for the first pilot release. Automating it is a separate task. It should
-adopt the sibling Purrenade API's pipeline shape:
+Prove the exact-SHA sequence in staging and run the first pilot release manually. After the
+production backup, migration, activation, health and readiness checks pass, wire that same
+procedure to a dispatch-only workflow:
 
 * manual `workflow_dispatch` taking a full commit SHA;
 * a secret-free validation job checking that the SHA is on `main` and CI-green;
@@ -334,7 +445,8 @@ adopt the sibling Purrenade API's pipeline shape:
 * `known_hosts` provisioned out-of-band;
 * an unprivileged deployment account with an exact-command sudoers contract;
 * a root-owned, argument-free pre-migration backup helper;
-* reported failure boundaries, and no automatic rollback.
+* validate the expected environment and exact SHA in `/health`, then require a healthy `/ready`;
+* report the latest successful step and stop on failure. Any rollback is an operator decision.
 
 It should not adopt a pipeline that deploys automatically on every green push, cancels runs in
 flight, or deploys a branch head instead of an exact SHA.

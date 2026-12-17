@@ -42,3 +42,16 @@ whole decision look better-supported than it is.
 * The OpenAPI discipline must be enforced by tests rather than by generation.
 * The future admin panel is an API consumer, which means it is held to the same contract as
   the mobile client — it cannot depend on undocumented behaviour.
+
+## Deployment environments
+
+The invite-only pilot runs on a dedicated RideMate VPS with nginx terminating
+public HTTPS, a dedicated PHP 8.4 FPM pool, and PostgreSQL/PostGIS. A host that
+shares an nginx worker UID with unrelated PHP applications cannot provide that
+FastCGI access boundary.
+
+The shared development host can run synthetic-data staging on a loopback
+listener accessed through SSH, with a staging-only OS identity, database and
+backup. The staging listener is reachable by other processes on its host.
+Real testers, production credentials and production data belong on the
+dedicated VPS. See [the deployment runbook](../pilot-deployment.md).
