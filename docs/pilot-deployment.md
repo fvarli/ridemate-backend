@@ -53,47 +53,79 @@ of the failure modes below look like success.
 | Containers | none. RideMate does not use Docker in development or in production |
 | DNS | Cloudflare-managed zone, managed **manually by the owner** in Cloudflare. No tooling, script or API token creates or changes its records |
 
-On the dedicated host, run `nginx -t` and validate the PHP 8.4 FPM configuration
-before reloading either service. Invoke PHP 8.4 explicitly and leave the system
-alternative alone.
+The order below is the whole path. Each step ends in a check, and a failed check stops the
+sequence. The scripts in `ops/` were rehearsed end to end on a clean Ubuntu 24.04 userland on
+2026-12-22, including rollback, TLS installation with a throwaway certificate, relayed sign-in
+and a disposable restore. A container is not a VPS: systemd, the provider network and a public
+certificate are first proven on the real host.
 
-1. Bring up the dedicated host and its PostgreSQL/PostGIS and PHP 8.4 packages.
-2. Create the PostgreSQL database, role and PostGIS extension (§5).
-3. Prepare the deployment directory, environment file and storage permissions (§1.1, §4).
-4. Install the dedicated PHP-FPM pool. Verify socket access is restricted to nginx
-   and administrators, with no unrelated application running as nginx's worker UID.
-5. Validate the RideMate HTTP vhost at the new address using the production host header.
-6. Ask the owner to point the DNS-only `api.ridemate` A record to the dedicated address.
-   Check a public resolver, issue the certificate, then verify HTTP redirects and HTTPS.
+1. **SSH identity.** In the provider's web console, not over SSH, read the host key:
+   `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Connect only if the fingerprint SSH shows
+   is identical. Then confirm key-only login: `sudo sshd -T | grep -E '^(passwordauthentication|permitrootlogin)'`.
+2. **Inventory (read-only).** `cat /etc/os-release; nproc; free -m; df -h /; ss -tlnp`. Expect
+   Ubuntu 24.04, at least 2 GB RAM and only SSH listening publicly.
+3. **Packages** (below), simulated first.
+4. **Reviewed scripts**, as a root-owned copy at an exact, CI-green SHA.
+5. `sudo bash ops/preflight.sh host`: everything must pass.
+6. `sudo bash ops/bootstrap-root.sh`: identities, database, PostGIS, backup helper.
+7. `sudo bash ops/bootstrap-web.sh`: FPM pool and HTTP vhost.
+8. `sudo bash ops/deploy.sh <application SHA>` (§6).
+9. **Checkpoint: the HTTP vhost answers at the new address, before any DNS change.** From
+   another machine:
+   `curl -sS --resolve api.ridemate.ferzendervarli.com:80:<new address> http://api.ridemate.ferzendervarli.com/health`
+   must report `production` and the exact SHA.
+10. **DNS (owner).** Point the DNS-only `api.ridemate` A record to the new address. Remove any
+    AAAA record that names another host. Wait until `dig +short api.ridemate.ferzendervarli.com @1.1.1.1`
+    prints only the new address.
+11. **TLS.** `sudo certbot --nginx --redirect -d api.ridemate.ferzendervarli.com`, then
+    `sudo certbot renew --dry-run`.
+12. `sudo bash ops/preflight.sh deployed`: must end with `0 check(s) outstanding.`
+13. The disposable restore (§9.3), one relayed sign-in with the operator's own invited number
+    (§7), then the security checklist (§11).
 
-### Database and account foundation
+Certbot edits the installed vhost, so `bootstrap-web.sh` refuses to overwrite it afterwards.
+Later vhost changes are reviewed by hand.
 
-Review the package transaction first, then run the foundation script from a
-trusted copy of the reviewed revision in a root-owned directory:
+### Packages
+
+Ubuntu 24.04 ships PHP 8.3 and `composer.lock` needs PHP 8.4, so PHP comes from the
+`ppa:ondrej/php` archive. Everything else is stock Ubuntu.
 
 ```bash
-sudo apt-get -s install --no-install-recommends postgresql-16-postgis-3
-sudo env NEEDRESTART_SUSPEND=1 apt-get install --no-install-recommends postgresql-16-postgis-3
-sudo bash ./ops/bootstrap-root.sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends software-properties-common ca-certificates curl
+sudo add-apt-repository ppa:ondrej/php
+packages='nginx postgresql-16 postgresql-16-postgis-3
+  php8.4-fpm php8.4-cli php8.4-pgsql php8.4-mbstring php8.4-xml php8.4-intl
+  php8.4-bcmath php8.4-zip php8.4-curl git unzip sudo certbot python3-certbot-nginx'
+sudo apt-get -s install --no-install-recommends $packages   # review: no removals
+sudo apt-get install --no-install-recommends $packages
+
+# Composer, verified against the published checksum
+cd "$(mktemp -d)"
+curl -fsS https://getcomposer.org/installer -o composer-setup.php
+echo "$(curl -fsS https://composer.github.io/installer.sig)  composer-setup.php" | sha384sum -c -
+sudo /usr/bin/php8.4 composer-setup.php --install-dir=/usr/local/bin --filename=composer
+
+# The reviewed scripts, root-owned
+sudo git clone "$ORIGIN" /root/ridemate-ops      # the canonical HTTPS Git URL
+sudo git -C /root/ridemate-ops checkout --detach <reviewed ops SHA>
 ```
 
-Confirm the package transaction avoids shared-service upgrades or restarts and
-fits the available disk. The environment flag suspends the automatic
-needrestart hook for this transaction. The script creates the restricted accounts, app
-directory, PostgreSQL role and database, and exact backup sudo rule. It
-validates RideMate peer access and cross-database denial and lists the initial
-backup archive. Before inviting users, perform the disposable restore check
-in §9.3. Set `DB_HOST=/var/run/postgresql`, `DB_PORT=5432`,
-`DB_DATABASE=ridemate` and `DB_USERNAME=ridemate`. Leave `DB_PASSWORD` and
-`DB_URL` unset. Run PHP database and Artisan deployment operations as the
-`ridemate` OS account so PostgreSQL can authenticate by peer identity.
+Run the `ops/` commands from a root shell in `/root/ridemate-ops`. The ops SHA and the
+application SHA may differ: the scripts deploy whichever application SHA they are given.
 
-Review the FastCGI socket boundary before web activation. If nginx and any
-unrelated runtime share the same worker identity or socket access group,
-granting socket access to nginx also grants access to that runtime. Verify
-the denial from each sibling runtime identity before exposing RideMate. The
-foundation script leaves FastCGI, nginx, TLS and SSH key provisioning for
-that checkpoint.
+### What the foundation scripts leave behind
+
+`bootstrap-root.sh` creates the restricted accounts, the app directory, the PostgreSQL role and
+database, and one exact sudo rule for the backup helper. It verifies peer access and
+cross-database denial, and lists an initial backup. `bootstrap-web.sh` installs
+`ops/fpm-pool.conf` and `ops/nginx-site.conf`, disables PHP's stock `www` pool (which runs as
+nginx's own user) and removes nginx's default site. It refuses a host that already serves
+another site or pool. Both can be re-run.
+
+PostgreSQL authenticates RideMate by OS identity over the local socket, so there is no database
+password. Every Artisan command runs as the `ridemate` OS user.
 
 ### 1.1 Host layout to confirm at bootstrap
 
@@ -104,15 +136,18 @@ in the operator inventory:
 | --- | --- |
 | Deployment directory | `<api-root>` = `/var/www/ridemate-backend` (owner decision, following the sibling convention `/var/www/<project>`), a Git checkout owned by the deployment account |
 | PHP-FPM | A **dedicated pool** for RideMate: its own OS user and its own socket under the host's PHP 8.4 FPM service. Not the shared `www-data` pool (see below) |
-| PostgreSQL | Server version 16.x. The `postgresql-16-postgis-3` package must be installed. It may not be, because no sibling uses PostGIS |
-| nginx | A RideMate-only server block. Its document root is `<api-root>/public` and PHP goes to RideMate's pool socket |
+| PostgreSQL | Server version 16.x. The `postgresql-16-postgis-3` package must be installed |
+| nginx | A RideMate-only server block (`ops/nginx-site.conf`). Every path goes to `public/index.php` through RideMate's pool socket, so nginx needs no access to the checkout. Any other `Host` gets `421` |
 
 **Why a dedicated FPM pool.** The operator relay writes live passcodes to disk, readable only by
 the PHP runtime's OS user (§7). If RideMate ran as the same user as the other applications on
 the host, any one of them could read RideMate's passcodes. A dedicated pool user keeps the relay
 directory, `.env` and `storage/` private to RideMate.
 
-### 1.2 Private shared-host staging
+### 1.2 Private shared-host staging (optional)
+
+This is a development rehearsal, **not a prerequisite for production**. The dedicated host does
+not depend on it.
 
 Use only synthetic phone numbers, accounts, routes and other test data. The shared
 host's nginx and sibling PHP runtimes use the same OS identity. Keep the staging
@@ -335,8 +370,10 @@ one to expect.
 
 ## 4. Environment
 
-Start from `.env.example`. `.env` is never committed. It is readable only by the deployment
-account and RideMate's FPM pool user, and it is not under `public/`.
+`ops/production.env.example` holds the pilot values below; `ops/deploy.sh` installs it as `.env`
+on the first deploy only and generates the key in place. `.env` is never committed. It is
+readable only by RideMate's runtime user (not by the deployment account), and it is not under
+`public/`.
 
 | Key | Pilot value | Why |
 |---|---|---|
@@ -412,30 +449,35 @@ Nothing else is seeded. There are no demo accounts and no example routes. Never 
 ## 6. Deploy the code
 
 ```bash
-cd <api-root>
-git fetch origin
-git checkout --force <full 40-character SHA>      # an exact reviewed revision, never a branch
-/usr/bin/php8.4 /usr/local/bin/composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
-# backup (§9), then:
-/usr/bin/php8.4 artisan migrate --force --no-interaction
-/usr/bin/php8.4 artisan config:cache
-/usr/bin/php8.4 artisan route:cache
-sudo systemctl reload php8.4-fpm
+sudo bash ops/deploy.sh <full 40-character SHA>
 ```
 
-The web server's document root is `public/`, and nothing above it is served. `storage/` and
-`bootstrap/cache/` are writable by RideMate's FPM pool user and by nobody else who does not
-need them.
+The script stops at the first failure, names the failed step and rolls nothing back. In order:
+
+1. **checkout**: refuses a dirty tree or a SHA that is not on `main`, then checks out that exact
+   revision as `ridemate-deploy`;
+2. **dependencies**: production Composer install, without package scripts;
+3. **environment**: first deploy only, installs `.env` and generates `APP_KEY`; always records
+   `APP_RELEASE`;
+4. **backup**: the root-owned helper (§9.1);
+5. **migrate**, then the idempotent place catalogue (§5);
+6. **activate**: configuration and route caches as `ridemate`, FPM reload;
+7. **health and readiness**: `/health` must report `production` and the exact SHA, and `/ready`
+   must be `200`.
+
+Confirm yourself that CI is green for the SHA; the script does not ask GitHub. There is no
+maintenance mode: for a few seconds during a deploy the old worker code can meet the new files,
+which is acceptable for a 5–20 person pilot.
 
 ### Application rollback is not database restore
 
 These are two different operations. They are never coupled, and neither is automatic.
 
-* **Application rollback**: check out the previous SHA, rebuild the caches and reload FPM. This
-  is safe only when no migration ran, or when the migrations that ran are compatible with the
+* **Application rollback**: run `ops/deploy.sh` with the previous SHA, which each deploy prints.
+  This is safe only when no migration ran, or when the migrations that ran are compatible with the
   older code.
 * **Database restore**: replace data from a backup. It loses everything written since the
-  backup, so it is a planned, explicitly authorised operator decision (§9.4), never a reflex.
+  backup, so it is a planned, explicitly authorised operator decision (§9.5), never a reflex.
 
 **A failed migration never triggers a restore automatically.** If a migration fails, stop. The
 schema may be partly changed. A person chooses between a forward fix and a planned restore.
@@ -444,7 +486,7 @@ migration's `down()` is deliberately empty.
 
 ### Planned automation
 
-Prove the exact-SHA sequence in staging and run the first pilot release manually. After the
+Run the first pilot release manually. After the
 production backup, migration, activation, health and readiness checks pass, wire that same
 procedure to a dispatch-only workflow:
 
@@ -513,7 +555,15 @@ Backups contain personal data (phone numbers, names, journeys). They are secret-
 artifacts: written to a root-restricted directory outside every Git checkout and outside
 `<api-root>`, never copied off the host casually, never pasted into a diagnostic.
 
+**Not decided yet (owner):** how long backups are kept, whether one is also taken on a schedule,
+and where an off-host copy lives. Today a backup exists only when a deploy or the operator takes
+one, and it is lost with the host.
+
 ### 9.1 Take a backup
+
+On the production host the root-owned helper does all of this and checks the archive:
+`sudo /usr/local/sbin/ridemate-backup`. The newest file in `/var/backups/ridemate` is `$BACKUP`
+below. The manual form, for reference:
 
 `pg_dump` runs as the `postgres` OS user, which cannot traverse a root-only directory. Let it
 write to stdout and let root place the file:
@@ -597,7 +647,9 @@ owner approval. Afterwards, rebuild caches and re-run §8 and a full sign-in.
 
 ## 11. Security checks before exposing the API
 
-Tick every one before an invite goes out.
+Tick every one before an invite goes out. `sudo bash ops/preflight.sh deployed` checks most of
+them without changing anything; the client address, relayed sign-in, restore, notice and commit
+items stay manual.
 
 - [ ] `APP_ENV=production` and `APP_DEBUG=false`, confirmed through the cached configuration
       (`/usr/bin/php8.4 artisan about --only=environment`), not only by reading `.env`.
