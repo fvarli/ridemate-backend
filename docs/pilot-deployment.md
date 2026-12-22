@@ -224,6 +224,17 @@ curl -fsS http://127.0.0.1:18083/health
 curl -fsS http://127.0.0.1:18083/ready
 ```
 
+Then run the synthetic journey over the tunnel. It takes about a minute, stops on the
+wrong environment or release, exits non-zero on any failure and prints no passcode or
+token. `--artisan` is whatever runs Artisan on the staging host as `ridemate_stage`:
+
+```bash
+python3 tool/staging-smoke.py --release <full-sha> --artisan '<staging artisan command prefix>'
+```
+
+It covers the checks in the next paragraph up to and including suspension. The archive
+and restore checks stay manual.
+
 Confirm `staging`, the exact SHA and both dependency checks. Confirm invalid input
 has an error code and request ID, and an unauthenticated `/api/v1/me` returns 401.
 Use synthetic driver, passenger and unrelated-account identities for sign-in,
