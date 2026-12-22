@@ -511,7 +511,7 @@ OS user**, in a `0700` directory with `0600` files. The operator therefore reads
 same user:
 
 ```bash
-sudo -u <ridemate-pool-user> /usr/bin/php8.4 artisan ridemate:otp:relay
+sudo -u ridemate /usr/bin/php8.4 /var/www/ridemate-backend/artisan ridemate:otp:relay
 ```
 
 Run it as a different user and the command cannot read the directory. **It then prints "No
@@ -527,9 +527,9 @@ The account commands an operator needs during the pilot already exist. They run 
 pool user:
 
 ```bash
-sudo -u <ridemate-pool-user> /usr/bin/php8.4 artisan ridemate:account:suspend <phone>
-sudo -u <ridemate-pool-user> /usr/bin/php8.4 artisan ridemate:account:restore <phone>
-sudo -u <ridemate-pool-user> /usr/bin/php8.4 artisan ridemate:session:revoke <session-id>
+sudo -u ridemate /usr/bin/php8.4 /var/www/ridemate-backend/artisan ridemate:account:suspend <phone>
+sudo -u ridemate /usr/bin/php8.4 /var/www/ridemate-backend/artisan ridemate:account:restore <phone>
+sudo -u ridemate /usr/bin/php8.4 /var/www/ridemate-backend/artisan ridemate:session:revoke <session-id>
 ```
 
 ## 8. Verify
